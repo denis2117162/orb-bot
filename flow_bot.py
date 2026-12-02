@@ -310,6 +310,8 @@ def buy(occ, budget, stop, t2):
         if o["status"] == "filled": return o, ""
         try: req("DELETE", TRADE + f"/v2/orders/{o['id']}")
         except Exception: pass
+        time.sleep(2); o = get(TRADE, f"/v2/orders/{o['id']}")
+        if float(o.get("filled_qty") or 0) > 0: return o, ""  # partly filled: keep what we got, don't buy again
     return None, "not filled after 3 tries"
 
 
@@ -331,7 +333,7 @@ def today_entries(d):
             stop = float(next(x[1:] for x in parts if x.startswith("s"))); t2 = float(next(x[1:] for x in parts if x.startswith("t")))
         except StopIteration:
             continue
-        ft = datetime.fromisoformat(o["filled_at"].replace("Z", "+00:00")).astimezone(ET)
+        ft = datetime.fromisoformat((o.get("filled_at") or o.get("updated_at") or o["submitted_at"])[:26].rstrip("Z") + "+00:00").astimezone(ET)
         out.append({"name": mt.group(1), "side": 1 if mt.group(3) == "C" else -1, "occ": o["symbol"], "stop": stop,
                     "t2": t2, "qty": int(float(o["filled_qty"])), "fill": float(o["filled_avg_price"]), "m": bar_start(ft)})
     return out
@@ -358,7 +360,7 @@ def run(d, replay=False):
     base = baselines(d)
     log("baselines ready: " + ", ".join(f"{n}:{len(v)}" for n, v in base.items()))
     exp = week_expiry(d); daily = {n: daily_levels(n, d) for n in NAMES}
-    pm = {n: ob.premarket_levels(n, d) for n in NAMES} if not replay else {}
+    pm = {}  # premarket high/low, fetched when a play is planned (the premarket is over by then)
     flow, fbars, cs_cache, warmed = Flow(), {}, {}, set()
     trades, open_t, last_lean, done_names = [], [], None, set()
     if not replay:  # pick up anything an earlier run did today
@@ -406,6 +408,7 @@ def run(d, replay=False):
         for strength, n, side, net, cb, pb in sorted(cands, reverse=True):
             if len(trades) >= MAX_TRADES: break
             s, spy = sb[n][mn], sb["SPY"][mn]; price = s["c"]
+            if not replay and n not in pm: pm[n] = ob.premarket_levels(n, d)
             levels = build_levels(n, d, sb, mn, cs_cache[n], daily, pm)
             (stop, sname), tgts = stop_targets(levels, price, side)
             want = "call" if side == 1 else "put"

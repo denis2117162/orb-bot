@@ -347,6 +347,10 @@ def run(d, replay=False):
     a = ob.account() if not replay else {"equity": "10000", "last_equity": "10000"}
     equity = ob.sizing_equity(float(a["equity"])) if not replay else 10000.0
     log(f"flow bot {'REPLAY ' if replay else ''}{d}: names {','.join(NAMES)}, lag {LAG} min, equity ${equity:,.0f}")
+    if not replay:
+        tg(f"Flow bot on (paper): watching {', '.join(NAMES)}. Big-order surges in this week's options, checked against "
+           f"VWAP, SPY and the Desk; max {MAX_TRADES} plays, {ob.RISK:.0%} of ${equity:,.0f} each. "
+           f"Free data: flow is read {LAG} min late, first read about {at(d, SCAN_FIRST + 5 + LAG):%H:%M} ET.")
     base = baselines(d)
     log("baselines ready: " + ", ".join(f"{n}:{len(v)}" for n, v in base.items()))
     exp = week_expiry(d); daily = {n: daily_levels(n, d) for n in NAMES}

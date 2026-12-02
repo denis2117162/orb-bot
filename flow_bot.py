@@ -275,7 +275,7 @@ def stop_targets(levels, price, side):
         stop = st[0] if st else (max(price, vw) * 1.005, "0.5% above VWAP"); tg_ = below[:2]
     while len(tg_) < 2:
         last = tg_[-1][0] if tg_ else price
-        tg_.append((last + side * price * 0.005, "+0.5% step"))
+        tg_.append((last + side * price * 0.005, "0.5% step, no level"))
     return stop, tg_
 
 
@@ -409,7 +409,10 @@ def run(d, replay=False):
             levels = build_levels(n, d, sb, mn, cs_cache[n], daily, pm)
             (stop, sname), tgts = stop_targets(levels, price, side)
             want = "call" if side == 1 else "put"
-            con = min((c for c in cs_cache[n] if c["type"] == want), key=lambda c: abs(float(c["strike_price"]) - price))
+            cs_play = cs_cache[n]
+            if abs(price / sb[n][min(sb[n])]["o"] - 1) > 0.03:  # big move since the open: list strikes around the price now
+                cs_play = contracts(n, exp, price * 0.97, price * 1.03, d) or cs_play
+            con = min((c for c in cs_play if c["type"] == want), key=lambda c: abs(float(c["strike_price"]) - price))
             plan = (f"PLAY {n} {'CALL' if side > 0 else 'PUT'} {float(con['strike_price']):g} exp {exp:%m/%d} ({con['symbol']})\n"
                     f"Stock {price:.2f} | stop: {'below' if side > 0 else 'above'} {stop:.2f} ({sname}) | "
                     f"{'resistance' if side > 0 else 'support'} ahead {tgts[0][0]:.2f} ({tgts[0][1]}), {tgts[1][0]:.2f} ({tgts[1][1]})"
@@ -424,7 +427,7 @@ def run(d, replay=False):
                 tg("[replay] " + plan); trades.append(entry); done_names.add(n); continue
             if ob.daily_loss_hit(equity)[0]:
                 tg(f"Skipped {n}: daily loss limit reached"); continue
-            con2, err = affordable(cs_cache[n], want, price, ob.RISK * equity)
+            con2, err = affordable(cs_play, want, price, ob.RISK * equity)
             if not con2:
                 tg(f"Skipped {n}: too expensive at this size ({err})\n{plan}"); done_names.add(n); continue
             if con2["symbol"] != con["symbol"]:

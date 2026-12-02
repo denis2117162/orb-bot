@@ -5,7 +5,10 @@ name: Flow bot (paper)
 # positions. A job can only run 6 hours, so it hands off around 14:45 ET; the queued afternoon run picks up today's
 # positions from the paper account (stop and target are stored in each order's id) and closes everything at 15:45 ET.
 # Extra start times are backups because GitHub's scheduler can run late or skip.
-# Manual: phase "replay" with day "YYYY-MM-DD" or "YYYY-MM-DD:YYYY-MM-DD" runs the whole pipeline on past days
+# The bot keeps 20+ days of per-bar flow totals (derived numbers only) in the Actions cache (flowbase.json) so the
+# morning start doesn't re-download a month of option trades; the 4:20 pm run adds each day.
+# Manual: phase "record" with day "YYYY-MM-DD:YYYY-MM-DD" backfills the history;
+# phase "replay" with day "YYYY-MM-DD" or "YYYY-MM-DD:YYYY-MM-DD" runs the whole pipeline on past days
 # (no orders, nothing sent to Telegram, results in the run log); "status" lists today's plays.
 on:
   schedule:
@@ -14,10 +17,11 @@ on:
     - cron: "7 15 * * 1-5"
     - cron: "37 19 * * 1-5"
     - cron: "7 20 * * 1-5"
+    - cron: "20 21 * * 1-5"   # 4:20 pm ET: record today's flow history for tomorrow's baselines
   workflow_dispatch:
     inputs:
       phase:
-        description: "replay, auto or status"
+        description: "replay, auto, status or record"
         default: "replay"
       day:
         description: "YYYY-MM-DD or YYYY-MM-DD:YYYY-MM-DD for replay"
@@ -36,6 +40,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Restore flow history
+        uses: actions/cache/restore@v4
+        with:
+          path: flowbase.json
+          key: flowbase-${{ github.run_id }}
+          restore-keys: flowbase-
       - name: Flow bot
         env:
           ALPACA_KEY_ID: ${{ secrets.ALPACA_KEY_ID }}
@@ -54,4 +64,10 @@ jobs:
           EXIT_MODE: "option"
           TP_PCT: "1.0"
           SL_PCT: "0.5"
-        run: python flow_bot.py "${{ inputs.phase || 'auto' }}" "${{ inputs.day }}"
+        run: python flow_bot.py "${{ inputs.phase || (github.event.schedule == '20 21 * * 1-5' && 'record') || 'auto' }}" "${{ inputs.day }}"
+      - name: Save flow history
+        if: always() && hashFiles('flowbase.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: flowbase.json
+          key: flowbase-${{ github.run_id }}-${{ github.run_attempt }}

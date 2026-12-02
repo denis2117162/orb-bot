@@ -2,12 +2,14 @@
 
   DESK     every 5 minutes, a market lean (CALLS / PUTS / NEUTRAL) from four votes: SPY vs its VWAP, SPY's move since
            the open, sector breadth (11 SPDR sector ETFs above VWAP), and volatility (VIXY rising or falling).
-  SCANNER  for each name, big option orders (>= $10k premium) on this week's contracts near the money, split into
-           buys and sells by the tick test. A surge = net bullish (or bearish) big-order premium >= 3x that name's
+  SCANNER  for each name, big option orders (>= $10k premium) near the money, split into buys and sells by the tick
+           test: the 12 stocks on this week's contracts (strikes within 2%), SPY and QQQ on same-day (0DTE) contracts
+           (strikes within 1%). A surge = net bullish (or bearish) big-order premium >= FLOW_MULT (2) x that name's
            normal for the same time of day (median of the prior 20 days) AND the signal side's big buying >= 2x the
-           other side's.
-  GATE     the stock is on the trade's side of its VWAP, SPY is too, the stock beats (calls) / trails (puts) SPY since
-           the open, and the Desk is not against the trade. Strongest surge first; max MAX_TRADES a day; one per name.
+           other side's. Scans the bars from 9:30 to 13:55.
+  GATE     the name is on the trade's side of its VWAP; the market is too (SPY for stocks, the other ETF for SPY/QQQ);
+           relative strength (stocks: beat/trail SPY since the open; SPY/QQQ: up/down on the day); the Desk leans the
+           same way (|lean| >= 2). Strongest surge first; max MAX_TRADES a day; one per name.
   PLAN     contract (at-the-money, this week's expiry), entry, stop and two targets from LEVELS: prior-day high/low/
            close, premarket high/low, 5-day high/low, opening-range high/low, VWAP, 9/20 EMA (5-min), 50/200-day
            SMA, the day's expected move (from at-the-money implied volatility), and the call wall / put wall
@@ -42,9 +44,22 @@ EXIT_AT_TARGET = os.environ.get("EXIT_AT_TARGET", "0") == "1"
 EXIT_MODE = os.environ.get("EXIT_MODE", "option")
 TP_PCT = float(os.environ.get("TP_PCT", "1.0")); SL_PCT = float(os.environ.get("SL_PCT", "0.5"))
 MULTI = set("fghijlmtu") | set("knopqrs"); CANCEL = set("ACEG")
-SCAN_FIRST, SCAN_LAST = 595, 835   # bars starting 9:55 .. 13:55 ET (as tested)
+# A2 "Astro-aligned" rules (Denis, 2026-12-02; backtest BT-20261202-A2): SPY/QQQ same-day options added, flow >= 2x
+# normal, Desk must lean WITH the trade, scanning from the 9:30 bar.
+INDEX = [x.strip() for x in os.environ.get("FLOW_INDEX", "SPY,QQQ").split(",") if x.strip()]
+ALL = NAMES + [x for x in INDEX if x not in NAMES]
+K_FLOW = float(os.environ.get("FLOW_MULT", "2"))
+DESK_WITH = os.environ.get("DESK_WITH", "1") == "1"
+SCAN_FIRST, SCAN_LAST = int(os.environ.get("SCAN_FIRST_MIN", "570")), 835   # bars starting 9:30 .. 13:55 ET
+BASE_FILE = os.environ.get("FLOWBASE_FILE", "flowbase.json")  # daily flow history, kept in the Actions cache
 T_START = time.time(); RUN_LIMIT = float(os.environ.get("RUN_LIMIT_MIN", "340")) * 60  # GitHub stops jobs at 6h
 OCC = re.compile(r"^([A-Z]+)(\d{6})([CP])(\d{8})$")
+
+
+def is_index(n): return n in INDEX
+def near(n): return 0.01 if is_index(n) else 0.02           # strikes counted in the flow (as tested)
+def span(n): return 0.03 if is_index(n) else 0.05           # strikes listed around the open
+def expiry(n, d, wk): return d if is_index(n) else wk         # SPY/QQQ: same-day; stocks: this week's
 
 
 def ts(x):
@@ -118,7 +133,7 @@ def week_expiry(d):
 def contracts(sym, exp, lo, hi, d):
     """Listed contracts for one expiry in a strike range (works for expired contracts too via status=inactive)."""
     out = []
-    for status in (("active",) if exp >= now().date() else ("inactive", "active")):
+    for status in (("active",) if exp > now().date() else ("active", "inactive") if exp == now().date() else ("inactive", "active")):
         tok = None
         while True:
             p = dict(underlying_symbols=sym, expiration_date=exp.isoformat(), strike_price_gte=f"{lo:.2f}",
@@ -191,12 +206,12 @@ class Flow:
         return bars
 
 
-def net_flow(bars, cs, price, m):
+def net_flow(bars, cs, price, m, pct=0.02):
     """Bullish big-order premium near the money in bar m (calls bought + puts sold - calls sold - puts bought)."""
     net, cb, pb, seen = 0.0, 0.0, 0.0, False
     for c in cs:
         k = float(c["strike_price"])
-        if abs(k / price - 1) > 0.02: continue
+        if abs(k / price - 1) > pct: continue
         b = bars.get((c["symbol"], m))
         if not b: continue
         seen = True
@@ -211,29 +226,65 @@ _DAY = {}
 def day_data(dd):
     """A past day's stock bars and, per name, (contracts, flow bars for the whole day). Cached for multi-day replays."""
     if dd not in _DAY:
-        sb = stock_bars(NAMES, dd, "sip"); exp = week_expiry(dd); per = {}
-        for n in NAMES:
+        sb = stock_bars(ALL, dd, "sip"); wk = week_expiry(dd); per = {}
+        for n in ALL:
             if not sb.get(n): continue
-            op = sb[n][min(sb[n])]["o"]; cs = contracts(n, exp, op * 0.95, op * 1.05, dd)
-            if cs: per[n] = (cs, Flow().pull([c["symbol"] for c in cs], at(dd, 570), at(dd, 960)))
+            op = sb[n][min(sb[n])]["o"]; cs = contracts(n, expiry(n, dd, wk), op * (1 - span(n)), op * (1 + span(n)), dd)
+            if cs: per[n] = (cs, Flow().pull([c["symbol"] for c in cs], at(dd, 570), at(dd, SCAN_LAST + 10)))
         _DAY[dd] = (sb, per)
     return _DAY[dd]
+
+
+def day_absnet(dd):
+    """{name: {bar: |net big-order flow|}} for one past day (bars with any trade only, as in the backtest)."""
+    sb, per = day_data(dd); out = {n: {} for n in ALL}
+    for n, (cs, bars) in per.items():
+        for m in range(570, SCAN_LAST + 1, 5):
+            if m in sb[n]:
+                net, _, _, seen = net_flow(bars, cs, sb[n][m]["c"], m, near(n))
+                if seen: out[n][str(m)] = round(abs(net), 2)
+    return out
+
+
+def load_base():
+    try:
+        import json
+        with open(BASE_FILE) as f: return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_base(cache):
+    import json
+    keep = sorted(cache)[-45:]
+    with open(BASE_FILE, "w") as f: json.dump({k: cache[k] for k in keep}, f)
 
 
 def baselines(d, flowlog=True):
     """Median |net flow| per name and bar over the prior 20 trading days (same rules as the backtest)."""
     cal = get(TRADE, "/v2/calendar", start=(d - timedelta(days=40)).isoformat(), end=(d - timedelta(days=1)).isoformat())
     days = [date.fromisoformat(x["date"]) for x in cal][-20:]
-    hist = {n: {} for n in NAMES}; t0 = time.time()
+    hist = {n: {} for n in ALL}; t0 = time.time(); cache = load_base(); new = 0
     for dd in days:
-        sb, per = day_data(dd)
-        for n, (cs, bars) in per.items():
-            for m in range(SCAN_FIRST, SCAN_LAST + 1, 5):
-                if m in sb[n]:
-                    net, _, _, seen = net_flow(bars, cs, sb[n][m]["c"], m)
-                    if seen: hist[n].setdefault(m, []).append(abs(net))
-        if flowlog and time.time() - t0 > 5: log(f"baseline day {dd} done ({(time.time() - t0) / 60:.1f} min)")
+        k = dd.isoformat()
+        if not (k in cache and all(n in cache[k] for n in ALL)):
+            cache[k] = day_absnet(dd); new += 1
+            if flowlog: log(f"baseline day {dd} computed ({(time.time() - t0) / 60:.1f} min)")
+        for n, mm in cache[k].items():
+            if n in hist:
+                for m, v in mm.items(): hist[n].setdefault(int(m), []).append(v)
+    if new: save_base(cache)
+    log(f"baselines: {len(days) - new} days from the cache, {new} computed")
     return {n: {m: statistics.median(v) for m, v in hm.items() if len(v) >= 10} for n, hm in hist.items()}
+
+
+def record(days):
+    """After the close: add each day's flow history to the cache so the morning start is quick."""
+    cache = load_base()
+    for dd in days:
+        cache[dd.isoformat()] = day_absnet(dd); log(f"recorded {dd}")
+        _DAY.pop(dd, None)
+    save_base(cache)
 
 
 # ------------------------------------------------------------------ desk
@@ -362,14 +413,15 @@ def out_of_time():
 def run(d, replay=False):
     a = ob.account() if not replay else {"equity": "10000", "last_equity": "10000"}
     equity = ob.sizing_equity(float(a["equity"])) if not replay else 10000.0
-    log(f"flow bot {'REPLAY ' if replay else ''}{d}: names {','.join(NAMES)}, lag {LAG} min, equity ${equity:,.0f}")
+    log(f"flow bot {'REPLAY ' if replay else ''}{d}: names {','.join(ALL)}, lag {LAG} min, equity ${equity:,.0f}")
     if not replay:
-        tg(f"Flow bot on (paper): watching {', '.join(NAMES)}. Big-order surges in this week's options, checked against "
-           f"VWAP, SPY and the Desk; max {MAX_TRADES} plays, {ob.RISK:.0%} of ${equity:,.0f} each. "
+        tg(f"Flow bot on (paper): watching {', '.join(ALL)}. Big-order surges ({K_FLOW:g}x normal) in this week's options "
+           f"(same-day for {'/'.join(INDEX)}), checked against VWAP, the market and the Desk{' (must agree)' if DESK_WITH else ''}; "
+           f"max {MAX_TRADES} plays, {ob.RISK:.0%} of ${equity:,.0f} each. "
            f"Free data: flow is read {LAG} min late, first read about {at(d, SCAN_FIRST + 5 + LAG):%H:%M} ET.")
     base = baselines(d)
     log("baselines ready: " + ", ".join(f"{n}:{len(v)}" for n, v in base.items()))
-    exp = week_expiry(d); daily = {n: daily_levels(n, d) for n in NAMES}
+    exp = week_expiry(d); daily = {n: daily_levels(n, d) for n in ALL}
     pm = {}  # premarket high/low, fetched when a play is planned (the premarket is over by then)
     flow, fbars, cs_cache, warmed = Flow(), {}, {}, set()
     trades, open_t, last_lean, done_names = [], [], None, set()
@@ -388,54 +440,57 @@ def run(d, replay=False):
                 m += 5; continue
         mn = min(955, 5 * ((m + 5 + LAG) // 5) - 5)  # last complete stock bar when flow bar m becomes visible
         feed = "sip" if replay or LAG == 0 else "iex"  # free plan: real-time stock data is IEX only
-        sb = stock_bars(NAMES + ["SPY"] + SECTORS + ["VIXY"], d, feed, end=at(d, mn + 5))
+        sb = stock_bars(list(dict.fromkeys(ALL + ["SPY", "QQQ"] + SECTORS + ["VIXY"])), d, feed, end=at(d, mn + 5))
         lean, why = desk_lean(sb, mn); w = lean_word(lean)
         if w != last_lean:
             tg(f"DESK {at(d, mn + 5):%H:%M}: leaning {w} ({lean:+d}/4) - {why}"); last_lean = w
         cands = []
-        for n in NAMES:
+        for n in ALL:
+            mk_sym = ("QQQ" if n == "SPY" else "SPY") if is_index(n) else "SPY"  # the "market" check
             if (n in done_names or len(trades) >= MAX_TRADES or m not in sb.get(n, {}) or mn not in sb.get(n, {})
-                    or mn not in sb.get("SPY", {}) or m not in base.get(n, {})): continue
+                    or mn not in sb.get("SPY", {}) or mn not in sb.get(mk_sym, {}) or m not in base.get(n, {})): continue
             if replay:
                 if n not in day_data(d)[1]: continue
                 cs_cache[n], fb = day_data(d)[1][n]; fbars.update(fb)
             else:
                 if n not in cs_cache:
-                    op = sb[n][min(sb[n])]["o"]; cs_cache[n] = contracts(n, exp, op * 0.95, op * 1.05, d)
+                    op = sb[n][min(sb[n])]["o"]; cs_cache[n] = contracts(n, expiry(n, d, exp), op * (1 - span(n)), op * (1 + span(n)), d)
                 if not cs_cache[n]: continue
                 fb = flow.pull([c["symbol"] for c in cs_cache[n]], at(d, m if n in warmed else 570), at(d, m + 5))
                 fbars.update(fb); warmed.add(n)  # first pull starts at the open so the tick test has history
             cs = cs_cache[n]
-            net, cb, pb, _ = net_flow(fbars, cs, sb[n][m]["c"], m); b0 = base[n][m]
+            net, cb, pb, _ = net_flow(fbars, cs, sb[n][m]["c"], m, near(n)); b0 = base[n][m]
             if b0 <= 0: continue
-            side = 1 if (net >= 3 * b0 and cb >= 2 * pb) else -1 if (net <= -3 * b0 and pb >= 2 * cb) else 0
+            side = 1 if (net >= K_FLOW * b0 and cb >= 2 * pb) else -1 if (net <= -K_FLOW * b0 and pb >= 2 * cb) else 0
             if not side: continue
-            s, spy = sb[n][mn], sb["SPY"][mn]
-            ok = ((s["c"] > s["vwap"]) == (side == 1) and (spy["c"] > spy["vwap"]) == (side == 1)
-                  and side * (s["ret0"] - spy["ret0"]) > 0 and side * lean >= 0)
+            s, mk = sb[n][mn], sb[mk_sym][mn]
+            rs = s["ret0"] if is_index(n) else s["ret0"] - sb["SPY"][mn]["ret0"]
+            ok = ((s["c"] > s["vwap"]) == (side == 1) and (mk["c"] > mk["vwap"]) == (side == 1)
+                  and side * rs > 0 and side * lean >= (2 if DESK_WITH else 0))
             log(f"flow bar {at(d, m):%H:%M} (seen {at(d, mn + 5):%H:%M}) {n} surge {'CALL' if side > 0 else 'PUT'} {abs(net) / b0:.1f}x normal -> gate {'PASS' if ok else 'fail'}")
-            if ok: cands.append((abs(net) / b0, n, side, net, cb, pb))
-        for strength, n, side, net, cb, pb in sorted(cands, reverse=True):
+            if ok: cands.append((abs(net) / b0, n, side, net, cb, pb, mk_sym, rs))
+        for strength, n, side, net, cb, pb, mk_sym, rs in sorted(cands, reverse=True):
             if len(trades) >= MAX_TRADES: break
-            s, spy = sb[n][mn], sb["SPY"][mn]; price = s["c"]
+            s = sb[n][mn]; price = s["c"]; xp_n = expiry(n, d, exp)
             if not replay and n not in pm: pm[n] = ob.premarket_levels(n, d)
             levels = build_levels(n, d, sb, mn, cs_cache[n], daily, pm)
             (stop, sname), tgts = stop_targets(levels, price, side)
             want = "call" if side == 1 else "put"
             cs_play = cs_cache[n]
             if abs(price / sb[n][min(sb[n])]["o"] - 1) > 0.03:  # big move since the open: list strikes around the price now
-                cs_play = contracts(n, exp, price * 0.97, price * 1.03, d) or cs_play
+                cs_play = contracts(n, xp_n, price * 0.97, price * 1.03, d) or cs_play
             con = min((c for c in cs_play if c["type"] == want), key=lambda c: abs(float(c["strike_price"]) - price))
             ex_txt = (f"exits: option +{TP_PCT:.0%} (limit order) or -{SL_PCT:.0%}, else 15:45" if EXIT_MODE == "option" else
                       f"exit: 5-min close back {'below' if side > 0 else 'above'} VWAP {levels['VWAP']:.2f}, "
                       f"hard stop {stop:.2f} ({sname})")
-            plan = (f"PLAY {n} {'CALL' if side > 0 else 'PUT'} {float(con['strike_price']):g} exp {exp:%m/%d} ({con['symbol']})\n"
+            plan = (f"PLAY {n} {'CALL' if side > 0 else 'PUT'} {float(con['strike_price']):g} exp {xp_n:%m/%d}"
+                    f"{' (0DTE)' if xp_n == d else ''} ({con['symbol']})\n"
                     f"Stock {price:.2f} | {'support' if side > 0 else 'resistance'} {stop:.2f} ({sname}) | "
                     f"{'resistance' if side > 0 else 'support'} ahead {tgts[0][0]:.2f} ({tgts[0][1]}), {tgts[1][0]:.2f} ({tgts[1][1]})\n"
                     f"{ex_txt}\n"
                     f"Why: big-order {'call buying' if side > 0 else 'put buying'} {strength:.1f}x normal "
-                    f"(net ${abs(net) / 1000:,.0f}k), {'above' if side > 0 else 'below'} VWAP, "
-                    f"{(s['ret0'] - spy['ret0']) * 100:+.2f}% vs SPY, Desk {w} ({lean:+d})"
+                    f"(net ${abs(net) / 1000:,.0f}k), {'above' if side > 0 else 'below'} VWAP, {mk_sym} agrees, "
+                    f"{rs * 100:+.2f}% {'on the day' if is_index(n) else 'vs SPY'}, Desk {w} ({lean:+d})"
                     + (f"\nFlow read is {LAG} min delayed (free data)" if LAG else ""))
             entry = {"name": n, "side": side, "occ": con["symbol"], "stop": stop, "t2": tgts[1][0], "m": mn, "plan": plan}
             if replay:
@@ -577,6 +632,15 @@ def exit_trade(t, open_t, why):
 
 
 def main(phase, arg=None):
+    if phase == "record":
+        if arg:
+            a, b = (arg.split(":") + [arg])[:2]
+            days = [date.fromisoformat(x["date"]) for x in get(TRADE, "/v2/calendar", start=a, end=b)]
+        else:
+            days = [now().date()] if now() >= at(now().date(), 960) else []
+            cal = get(TRADE, "/v2/calendar", start=now().date().isoformat(), end=now().date().isoformat())
+            if not cal or cal[0]["date"] != now().date().isoformat(): days = []
+        record(days); return
     if phase == "replay":
         a, b = (arg.split(":") + [arg])[:2]  # one day, or a range "YYYY-MM-DD:YYYY-MM-DD"
         cal = get(TRADE, "/v2/calendar", start=a, end=b); allr = []

@@ -12,7 +12,8 @@
            close, premarket high/low, 5-day high/low, opening-range high/low, VWAP, 9/20 EMA (5-min), 50/200-day
            SMA, the day's expected move (from at-the-money implied volatility), and the call wall / put wall
            (largest open interest above / below the price).
-  EXITS    first of: stock through the stop level, stock reaches target 2, a 5-min close back across VWAP, 15:45 ET.
+  EXITS    first of: a 5-min close back across VWAP (the backtested exit), the stock through the hard stop (first fixed
+           level beyond VWAP), 15:45 ET. Targets are levels to watch; sold automatically only with EXIT_AT_TARGET=1.
 
 Data note: on Alpaca's free plan, option trades are only available 15+ minutes after the fact, so the scanner reads
 the bar that ended FLOW_LAG_MIN minutes ago (default 16). With a real-time options data plan set FLOW_LAG_MIN=0.
@@ -32,6 +33,9 @@ SECTORS = ["XLK", "XLF", "XLE", "XLV", "XLY", "XLP", "XLI", "XLB", "XLU", "XLRE"
 LAG = int(os.environ.get("FLOW_LAG_MIN", "16"))
 MAX_TRADES = int(os.environ.get("MAX_TRADES", "3"))
 BIG = 10000.0
+# Sell automatically at target 2? Off by default: on the Nov 2026 replay, selling at level targets cut the biggest
+# winners (e.g. 11/20: +10%/+2%/+76% at targets vs +193%/+241%/+342% holding to the VWAP exit).
+EXIT_AT_TARGET = os.environ.get("EXIT_AT_TARGET", "0") == "1"
 MULTI = set("fghijlmtu") | set("knopqrs"); CANCEL = set("ACEG")
 SCAN_FIRST, SCAN_LAST = 595, 835   # bars starting 9:55 .. 13:55 ET (as tested)
 T_START = time.time(); RUN_LIMIT = float(os.environ.get("RUN_LIMIT_MIN", "340")) * 60  # GitHub stops jobs at 6h
@@ -408,8 +412,9 @@ def run(d, replay=False):
             con = min((c for c in cs_cache[n] if c["type"] == want), key=lambda c: abs(float(c["strike_price"]) - price))
             plan = (f"PLAY {n} {'CALL' if side > 0 else 'PUT'} {float(con['strike_price']):g} exp {exp:%m/%d} ({con['symbol']})\n"
                     f"Stock {price:.2f} | stop: {'below' if side > 0 else 'above'} {stop:.2f} ({sname}) | "
-                    f"targets {tgts[0][0]:.2f} ({tgts[0][1]}), {tgts[1][0]:.2f} ({tgts[1][1]}) | "
-                    f"reward/risk to target 2: {abs(tgts[1][0] - price) / max(abs(price - stop), 0.01):.1f}\n"
+                    f"{'resistance' if side > 0 else 'support'} ahead {tgts[0][0]:.2f} ({tgts[0][1]}), {tgts[1][0]:.2f} ({tgts[1][1]})"
+                    f"{' = targets' if EXIT_AT_TARGET else ''} | main exit: 5-min close back {'below' if side > 0 else 'above'} "
+                    f"VWAP {levels['VWAP']:.2f}\n"
                     f"Why: big-order {'call buying' if side > 0 else 'put buying'} {strength:.1f}x normal "
                     f"(net ${abs(net) / 1000:,.0f}k), {'above' if side > 0 else 'below'} VWAP, "
                     f"{(s['ret0'] - spy['ret0']) * 100:+.2f}% vs SPY, Desk {w} ({lean:+d})"
@@ -439,7 +444,7 @@ def run(d, replay=False):
             r = replay_outcome(d, t)
             if not r: log(f"[replay] {t['name']}: no option bars to score"); continue
             ret, why, tx, e, xp = r; usd = ob.RISK * 10000 * ret; tot += usd
-            r1 = replay_outcome(d, t, levels=False)
+            r1 = replay_outcome(d, t, target=not EXIT_AT_TARGET)
             res.append((d, t["name"], "CALL" if t["side"] > 0 else "PUT", f"{at(d, t['m'] + 5):%H:%M}", tx, why, e, xp, ret,
                         r1[0] if r1 else ret))
             tg(f"[replay] {t['name']} exit {tx} ({why}): option ${e:.2f} -> ${xp:.2f}, {ret:+.0%} after costs = {usd:+,.0f} on a $10k account")
@@ -459,7 +464,7 @@ def finish(open_t, d, n_trades):
         tg(f"Flow bot: all positions closed ({n_trades} plays today). Virtual account ${ob.sizing_equity(0):,.2f}")
 
 
-def replay_outcome(d, t, levels=True):
+def replay_outcome(d, t, levels=True, target=EXIT_AT_TARGET):
     """Walk the rest of the day with the live exit rules; price the option from its 5-min trade bars.
     levels=False: the backtested exit only (5-min close back across VWAP, else 15:45)."""
     sb = stock_bars([t["name"]], d, "sip")[t["name"]]
@@ -473,7 +478,7 @@ def replay_outcome(d, t, levels=True):
     for k in sorted(k for k in sb if tin <= k <= 940):
         b = sb[k]
         if levels and side * ((b["l"] if side > 0 else b["h"]) - t["stop"]) <= 0: why, xm = f"stop {t['stop']:.2f}", k; break
-        if levels and side * ((b["h"] if side > 0 else b["l"]) - t["t2"]) >= 0: why, xm = f"target {t['t2']:.2f}", k; break
+        if levels and target and side * ((b["h"] if side > 0 else b["l"]) - t["t2"]) >= 0: why, xm = f"target {t['t2']:.2f}", k; break
         if (b["c"] > b["vwap"]) != (side == 1): why, xm, nxt = "back across VWAP", k, True; break
     if nxt:
         later = [k for k in ob_ if k > xm]; xp = ob_[min(later)]["o"] if later else ob_[max(k for k in ob_ if k <= xm)]["c"]
@@ -490,7 +495,7 @@ def manage(open_t, d, m):
         p, s = px.get(t["name"]), sb.get(t["name"], {}).get(m)
         if p is None: continue
         if t["side"] * (p - t["stop"]) <= 0: exit_trade(t, open_t, f"stop {t['stop']:.2f}")
-        elif t["side"] * (p - t["t2"]) >= 0: exit_trade(t, open_t, f"target {t['t2']:.2f}")
+        elif EXIT_AT_TARGET and t["side"] * (p - t["t2"]) >= 0: exit_trade(t, open_t, f"target {t['t2']:.2f}")
         elif s and m > t["m"] and (s["c"] > s["vwap"]) != (t["side"] == 1): exit_trade(t, open_t, "back across VWAP")
 
 
@@ -513,10 +518,10 @@ def main(phase, arg=None):
             allr += run(date.fromisoformat(x["date"]), replay=True) or []
         if allr:
             log("REPLAY TABLE (day, name, side, entry, exit, why, option in, option out, return after costs, "
-                "return with VWAP-only exit):")
+                f"return {'without' if EXIT_AT_TARGET else 'with'} selling at target 2):")
             for r in allr: log("  " + " | ".join([str(r[0]), r[1], r[2], r[3], r[4], r[5], f"{r[6]:.2f}", f"{r[7]:.2f}",
                                                    f"{r[8]:+.0%}", f"{r[9]:+.0%}"]))
-            for lab, i in (("level stops/targets + VWAP exit", 8), ("VWAP exit only (as backtested)", 9)):
+            for lab, i in (("bot's exits", 8), ("same, " + ("without" if EXIT_AT_TARGET else "with") + " selling at target 2", 9)):
                 rets = [r[i] for r in allr]
                 log(f"REPLAY SUMMARY {a}..{b} [{lab}]: {len(rets)} plays, win {sum(x > 0 for x in rets) / len(rets):.0%}, "
                     f"avg {sum(rets) / len(rets):+.1%}, median {statistics.median(rets):+.1%}, "

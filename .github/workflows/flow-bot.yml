@@ -63,7 +63,7 @@ jobs:
           VIRTUAL_START: "10000"
           VIRTUAL_SINCE: "2026-12-02"
           MIN_ONE_MULT: "1.5"
-          MAX_TRADES: "3"
+          MAX_TRADES: "6"   # Denis 2026-12-02: match Astro on paper
           FLOW_LAG_MIN: "16"
           DAILY_LOSS_LIMIT: "0.03"
           RUN_LIMIT_MIN: "340"

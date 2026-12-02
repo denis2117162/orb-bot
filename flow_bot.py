@@ -397,7 +397,8 @@ def run(d, replay=False):
             con = min((c for c in cs_cache[n] if c["type"] == want), key=lambda c: abs(float(c["strike_price"]) - price))
             plan = (f"PLAY {n} {'CALL' if side > 0 else 'PUT'} {float(con['strike_price']):g} exp {exp:%m/%d} ({con['symbol']})\n"
                     f"Stock {price:.2f} | stop: {'below' if side > 0 else 'above'} {stop:.2f} ({sname}) | "
-                    f"targets {tgts[0][0]:.2f} ({tgts[0][1]}), {tgts[1][0]:.2f} ({tgts[1][1]})\n"
+                    f"targets {tgts[0][0]:.2f} ({tgts[0][1]}), {tgts[1][0]:.2f} ({tgts[1][1]}) | "
+                    f"reward/risk to target 2: {abs(tgts[1][0] - price) / max(abs(price - stop), 0.01):.1f}\n"
                     f"Why: big-order {'call buying' if side > 0 else 'put buying'} {strength:.1f}x normal "
                     f"(net ${abs(net) / 1000:,.0f}k), {'above' if side > 0 else 'below'} VWAP, "
                     f"{(s['ret0'] - spy['ret0']) * 100:+.2f}% vs SPY, Desk {w} ({lean:+d})"

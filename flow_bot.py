@@ -435,7 +435,9 @@ def run(d, replay=False):
             r = replay_outcome(d, t)
             if not r: log(f"[replay] {t['name']}: no option bars to score"); continue
             ret, why, tx, e, xp = r; usd = ob.RISK * 10000 * ret; tot += usd
-            res.append((d, t["name"], "CALL" if t["side"] > 0 else "PUT", f"{at(d, t['m'] + 5):%H:%M}", tx, why, e, xp, ret))
+            r1 = replay_outcome(d, t, levels=False)
+            res.append((d, t["name"], "CALL" if t["side"] > 0 else "PUT", f"{at(d, t['m'] + 5):%H:%M}", tx, why, e, xp, ret,
+                        r1[0] if r1 else ret))
             tg(f"[replay] {t['name']} exit {tx} ({why}): option ${e:.2f} -> ${xp:.2f}, {ret:+.0%} after costs = {usd:+,.0f} on a $10k account")
         tg(f"[replay {d}] {len(trades)} plays, total {tot:+,.0f} ({tot / 100:+.2f}% of $10k)"); return res
     tg(f"Flow bot scan done for today: {len(trades)} plays, {len(open_t)} still open (managed until 15:45)")
@@ -453,8 +455,9 @@ def finish(open_t, d, n_trades):
         tg(f"Flow bot: all positions closed ({n_trades} plays today). Virtual account ${ob.sizing_equity(0):,.2f}")
 
 
-def replay_outcome(d, t):
-    """Walk the rest of the day with the live exit rules; price the option from its 5-min trade bars."""
+def replay_outcome(d, t, levels=True):
+    """Walk the rest of the day with the live exit rules; price the option from its 5-min trade bars.
+    levels=False: the backtested exit only (5-min close back across VWAP, else 15:45)."""
     sb = stock_bars([t["name"]], d, "sip")[t["name"]]
     js = get(DATA, "/v1beta1/options/bars", symbols=t["occ"], timeframe="5Min", start=at(d, 570).isoformat(),
              end=at(d, 960).isoformat(), limit=10000)
@@ -465,8 +468,8 @@ def replay_outcome(d, t):
     e = ob_[ks[0]]["o"]; side = t["side"]; why, xm, nxt = "15:45 close", 940, False
     for k in sorted(k for k in sb if tin <= k <= 940):
         b = sb[k]
-        if side * ((b["l"] if side > 0 else b["h"]) - t["stop"]) <= 0: why, xm = f"stop {t['stop']:.2f}", k; break
-        if side * ((b["h"] if side > 0 else b["l"]) - t["t2"]) >= 0: why, xm = f"target {t['t2']:.2f}", k; break
+        if levels and side * ((b["l"] if side > 0 else b["h"]) - t["stop"]) <= 0: why, xm = f"stop {t['stop']:.2f}", k; break
+        if levels and side * ((b["h"] if side > 0 else b["l"]) - t["t2"]) >= 0: why, xm = f"target {t['t2']:.2f}", k; break
         if (b["c"] > b["vwap"]) != (side == 1): why, xm, nxt = "back across VWAP", k, True; break
     if nxt:
         later = [k for k in ob_ if k > xm]; xp = ob_[min(later)]["o"] if later else ob_[max(k for k in ob_ if k <= xm)]["c"]
@@ -505,12 +508,15 @@ def main(phase, arg=None):
             if x.get("close", "16:00") != "16:00": log(f"{x['date']}: early close, skipped"); continue
             allr += run(date.fromisoformat(x["date"]), replay=True) or []
         if allr:
-            rets = [r[-1] for r in allr]
-            log("REPLAY TABLE (day, name, side, entry, exit, why, option in, option out, return after costs):")
-            for r in allr: log("  " + " | ".join([str(r[0]), r[1], r[2], r[3], r[4], r[5], f"{r[6]:.2f}", f"{r[7]:.2f}", f"{r[8]:+.0%}"]))
-            log(f"REPLAY SUMMARY {a}..{b}: {len(rets)} plays, win {sum(x > 0 for x in rets) / len(rets):.0%}, "
-                f"avg {sum(rets) / len(rets):+.1%}, median {statistics.median(rets):+.1%}, "
-                f"P&L at 3% of $10k per play {sum(rets) * ob.RISK * 10000:+,.0f}")
+            log("REPLAY TABLE (day, name, side, entry, exit, why, option in, option out, return after costs, "
+                "return with VWAP-only exit):")
+            for r in allr: log("  " + " | ".join([str(r[0]), r[1], r[2], r[3], r[4], r[5], f"{r[6]:.2f}", f"{r[7]:.2f}",
+                                                   f"{r[8]:+.0%}", f"{r[9]:+.0%}"]))
+            for lab, i in (("level stops/targets + VWAP exit", 8), ("VWAP exit only (as backtested)", 9)):
+                rets = [r[i] for r in allr]
+                log(f"REPLAY SUMMARY {a}..{b} [{lab}]: {len(rets)} plays, win {sum(x > 0 for x in rets) / len(rets):.0%}, "
+                    f"avg {sum(rets) / len(rets):+.1%}, median {statistics.median(rets):+.1%}, "
+                    f"P&L at 3% of $10k per play {sum(rets) * ob.RISK * 10000:+,.0f}")
         return
     d = now().date()
     cal = get(TRADE, "/v2/calendar", start=d.isoformat(), end=d.isoformat())

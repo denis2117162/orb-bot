@@ -20,7 +20,7 @@ the bar that ended FLOW_LAG_MIN minutes ago (default 16). With a real-time optio
 Phases:  auto (scheduled), replay YYYY-MM-DD (run the whole pipeline on a past day, no orders), status.
 PAPER ONLY: refuses non-paper accounts (same check as orb_bot).
 """
-import math, os, statistics, sys, time
+import math, os, re, statistics, sys, time
 from datetime import date, datetime, timedelta
 import orb_bot as ob
 
@@ -34,6 +34,8 @@ MAX_TRADES = int(os.environ.get("MAX_TRADES", "3"))
 BIG = 10000.0
 MULTI = set("fghijlmtu") | set("knopqrs"); CANCEL = set("ACEG")
 SCAN_FIRST, SCAN_LAST = 595, 835   # bars starting 9:55 .. 13:55 ET (as tested)
+T_START = time.time(); RUN_LIMIT = float(os.environ.get("RUN_LIMIT_MIN", "340")) * 60  # GitHub stops jobs at 6h
+OCC = re.compile(r"^([A-Z]+)(\d{6})([CP])(\d{8})$")
 
 
 def bar_start(t):  # minutes since midnight, floored to 5
@@ -52,7 +54,7 @@ def stock_bars(syms, d, feed, end=None):
         tok = None
         while True:
             p = dict(symbols=",".join(syms[i:i + 30]), timeframe="5Min", feed=feed, start=st.isoformat(),
-                     end=en.isoformat(), limit=10000, adjustment="split")
+                     end=en.isoformat(), limit=10000, adjustment="raw")  # raw prices match option strikes
             if tok: p["page_token"] = tok
             js = get(DATA, "/v2/stocks/bars", **p)
             for s, bl in (js.get("bars") or {}).items():
@@ -164,11 +166,12 @@ class Flow:
                         sg = self.sign.get(s, 0) if prev is None or pr == prev else (1 if pr > prev else -1)
                         if prev is None or pr != prev: self.lastp[s] = pr
                         self.sign[s] = sg
+                        m = bar_start(datetime.fromisoformat(x["t"][:26].rstrip("Z") + "+00:00").astimezone(ET))
+                        b = bars.setdefault((s, m), [0.0, 0.0])
                         if c in MULTI: continue
                         prem = pr * sz * 100
                         if prem < BIG or sg == 0: continue
-                        m = bar_start(datetime.fromisoformat(x["t"][:26].rstrip("Z") + "+00:00").astimezone(ET))
-                        b = bars.setdefault((s, m), [0.0, 0.0]); b[0 if sg > 0 else 1] += prem
+                        b[0 if sg > 0 else 1] += prem
                 tok = js.get("next_page_token")
                 if not tok: break
         return bars
@@ -176,15 +179,16 @@ class Flow:
 
 def net_flow(bars, cs, price, m):
     """Bullish big-order premium near the money in bar m (calls bought + puts sold - calls sold - puts bought)."""
-    net, cb, pb = 0.0, 0.0, 0.0
+    net, cb, pb, seen = 0.0, 0.0, 0.0, False
     for c in cs:
         k = float(c["strike_price"])
         if abs(k / price - 1) > 0.02: continue
         b = bars.get((c["symbol"], m))
         if not b: continue
+        seen = True
         if c["type"] == "call": net += b[0] - b[1]; cb += b[0]
         else: net += b[1] - b[0]; pb += b[0]
-    return net, cb, pb
+    return net, cb, pb, seen
 
 
 def baselines(d, flowlog=True):
@@ -201,7 +205,8 @@ def baselines(d, flowlog=True):
             bars = Flow().pull([c["symbol"] for c in cs], at(dd, 570), at(dd, 960))
             for m in range(SCAN_FIRST, SCAN_LAST + 1, 5):
                 if m in sb[n]:
-                    hist[n].setdefault(m, []).append(abs(net_flow(bars, cs, sb[n][m]["c"], m)[0]))
+                    net, _, _, seen = net_flow(bars, cs, sb[n][m]["c"], m)
+                    if seen: hist[n].setdefault(m, []).append(abs(net))
         if flowlog: log(f"baseline day {dd} done ({(time.time() - t0) / 60:.1f} min)")
     return {n: {m: statistics.median(v) for m, v in hm.items() if len(v) >= 10} for n, hm in hist.items()}
 
@@ -253,7 +258,7 @@ def stop_targets(levels, price, side):
 
 
 # ------------------------------------------------------------------ orders (paper)
-def buy(occ, budget):
+def buy(occ, budget, stop, t2):
     bid, ask = ob.option_quote(occ)
     if ask <= 0: return None, "no quote"
     qty = math.floor(budget / (ask * 100)) or (1 if ask * 100 <= ob.MIN_ONE_MULT * budget else 0)
@@ -263,7 +268,7 @@ def buy(occ, budget):
         bid, ask = ob.option_quote(occ); lim = round(min(cap, ask + 0.02), 2)
         o = req("POST", TRADE + "/v2/orders", {"symbol": occ, "qty": str(qty), "side": "buy", "type": "limit",
                                                "limit_price": f"{lim:.2f}", "time_in_force": "day",
-                                               "client_order_id": f"flow-{occ}-{int(time.time())}"})
+                                               "client_order_id": f"flow-{occ}-s{stop:.2f}-t{t2:.2f}-{int(time.time())}"})
         o = ob.wait_fill(o["id"], 15)
         if o["status"] == "filled": return o, ""
         try: req("DELETE", TRADE + f"/v2/orders/{o['id']}")
@@ -277,6 +282,33 @@ def sell(occ, qty, why):
     return ob.wait_fill(o["id"], 60)
 
 
+def today_entries(d):
+    """Today's filled flow-bot buys: [{name, side, occ, stop, t2, qty, fill, m}] (lets any run pick up the day)."""
+    out = []
+    for o in get(TRADE, "/v2/orders", status="all", after=at(d, 540).isoformat(), limit=500, direction="asc"):
+        cid = o.get("client_order_id") or ""
+        if not cid.startswith("flow-") or cid.startswith("flow-x-") or o["side"] != "buy" or not float(o.get("filled_qty") or 0):
+            continue
+        parts = cid.split("-"); mt = OCC.match(o["symbol"])
+        try:
+            stop = float(next(x[1:] for x in parts if x.startswith("s"))); t2 = float(next(x[1:] for x in parts if x.startswith("t")))
+        except StopIteration:
+            continue
+        ft = datetime.fromisoformat(o["filled_at"].replace("Z", "+00:00")).astimezone(ET)
+        out.append({"name": mt.group(1), "side": 1 if mt.group(3) == "C" else -1, "occ": o["symbol"], "stop": stop,
+                    "t2": t2, "qty": int(float(o["filled_qty"])), "fill": float(o["filled_avg_price"]), "m": bar_start(ft)})
+    return out
+
+
+def open_entries(d):
+    held = {p["symbol"]: int(float(p["qty"])) for p in ob.option_positions()}
+    return [dict(e, qty=held[e["occ"]]) for e in today_entries(d) if held.get(e["occ"], 0) > 0]
+
+
+def out_of_time():
+    return time.time() - T_START > RUN_LIMIT
+
+
 # ------------------------------------------------------------------ main loop
 def run(d, replay=False):
     a = ob.account() if not replay else {"equity": "10000", "last_equity": "10000"}
@@ -286,40 +318,50 @@ def run(d, replay=False):
     log("baselines ready: " + ", ".join(f"{n}:{len(v)}" for n, v in base.items()))
     exp = week_expiry(d); daily = {n: daily_levels(n, d) for n in NAMES}
     pm = {n: ob.premarket_levels(n, d) for n in NAMES} if not replay else {}
-    flow, fbars, cs_cache = Flow(), {}, {}
+    flow, fbars, cs_cache, warmed = Flow(), {}, {}, set()
     trades, open_t, last_lean, done_names = [], [], None, set()
+    if not replay:  # pick up anything an earlier run did today
+        trades = today_entries(d); open_t = open_entries(d); done_names = {t["name"] for t in trades}
+        if trades: log(f"earlier today: {len(trades)} plays, {len(open_t)} still open")
     last_m = SCAN_LAST if replay else None
     m = SCAN_FIRST
     while m <= SCAN_LAST:
         if not replay:
+            if out_of_time():
+                log("run time limit: handing off to the next scheduled run"); return
             ready = at(d, m + 5) + timedelta(minutes=LAG, seconds=20)
             if now() < ready: ob.sleep_until(ready)
-        feed = "sip" if replay or LAG >= 16 else "iex"
-        sb = stock_bars(NAMES + ["SPY"] + SECTORS + ["VIXY"], d, feed, end=at(d, m + 5))
-        lean, why = desk_lean(sb, m); w = lean_word(lean)
+            elif now() > ready + timedelta(minutes=10):  # started late: skip bars that are too old to act on
+                m += 5; continue
+        mn = min(955, 5 * ((m + 5 + LAG) // 5) - 5)  # last complete stock bar when flow bar m becomes visible
+        feed = "sip" if replay or LAG == 0 else "iex"  # free plan: real-time stock data is IEX only
+        sb = stock_bars(NAMES + ["SPY"] + SECTORS + ["VIXY"], d, feed, end=at(d, mn + 5))
+        lean, why = desk_lean(sb, mn); w = lean_word(lean)
         if w != last_lean:
-            tg(f"DESK {at(d, m):%H:%M}: leaning {w} ({lean:+d}/4) - {why}"); last_lean = w
+            tg(f"DESK {at(d, mn + 5):%H:%M}: leaning {w} ({lean:+d}/4) - {why}"); last_lean = w
         cands = []
         for n in NAMES:
-            if n in done_names or len(trades) >= MAX_TRADES or m not in sb.get(n, {}) or m not in base.get(n, {}): continue
+            if (n in done_names or len(trades) >= MAX_TRADES or m not in sb.get(n, {}) or mn not in sb.get(n, {})
+                    or mn not in sb.get("SPY", {}) or m not in base.get(n, {})): continue
             if n not in cs_cache:
                 op = sb[n][min(sb[n])]["o"]; cs_cache[n] = contracts(n, exp, op * 0.95, op * 1.05, d)
             cs = cs_cache[n]
             if not cs: continue
-            fb = flow.pull([c["symbol"] for c in cs], at(d, m), at(d, m + 5)); fbars.update(fb)
-            net, cb, pb = net_flow(fbars, cs, sb[n][m]["c"], m); b0 = base[n][m]
+            fb = flow.pull([c["symbol"] for c in cs], at(d, m if n in warmed else 570), at(d, m + 5)); fbars.update(fb)
+            warmed.add(n)  # first pull starts at the open so the tick test has history
+            net, cb, pb, _ = net_flow(fbars, cs, sb[n][m]["c"], m); b0 = base[n][m]
             if b0 <= 0: continue
             side = 1 if (net >= 3 * b0 and cb >= 2 * pb) else -1 if (net <= -3 * b0 and pb >= 2 * cb) else 0
             if not side: continue
-            s, spy = sb[n][m], sb["SPY"][m]
+            s, spy = sb[n][mn], sb["SPY"][mn]
             ok = ((s["c"] > s["vwap"]) == (side == 1) and (spy["c"] > spy["vwap"]) == (side == 1)
                   and side * (s["ret0"] - spy["ret0"]) > 0 and side * lean >= 0)
-            log(f"{at(d, m):%H:%M} {n} surge {'CALL' if side > 0 else 'PUT'} {abs(net) / b0:.1f}x normal -> gate {'PASS' if ok else 'fail'}")
+            log(f"flow bar {at(d, m):%H:%M} (seen {at(d, mn + 5):%H:%M}) {n} surge {'CALL' if side > 0 else 'PUT'} {abs(net) / b0:.1f}x normal -> gate {'PASS' if ok else 'fail'}")
             if ok: cands.append((abs(net) / b0, n, side, net, cb, pb))
         for strength, n, side, net, cb, pb in sorted(cands, reverse=True):
             if len(trades) >= MAX_TRADES: break
-            s, spy = sb[n][m], sb["SPY"][m]; price = s["c"]
-            levels = build_levels(n, d, sb, m, cs_cache[n], daily, pm)
+            s, spy = sb[n][mn], sb["SPY"][mn]; price = s["c"]
+            levels = build_levels(n, d, sb, mn, cs_cache[n], daily, pm)
             (stop, sname), tgts = stop_targets(levels, price, side)
             want = "call" if side == 1 else "put"
             con = min((c for c in cs_cache[n] if c["type"] == want), key=lambda c: abs(float(c["strike_price"]) - price))
@@ -330,12 +372,12 @@ def run(d, replay=False):
                     f"(net ${abs(net) / 1000:,.0f}k), {'above' if side > 0 else 'below'} VWAP, "
                     f"{(s['ret0'] - spy['ret0']) * 100:+.2f}% vs SPY, Desk {w} ({lean:+d})"
                     + (f"\nFlow read is {LAG} min delayed (free data)" if LAG else ""))
-            entry = {"name": n, "side": side, "occ": con["symbol"], "stop": stop, "t2": tgts[1][0], "m": m, "plan": plan}
+            entry = {"name": n, "side": side, "occ": con["symbol"], "stop": stop, "t2": tgts[1][0], "m": mn, "plan": plan}
             if replay:
                 tg("[replay] " + plan); trades.append(entry); done_names.add(n); continue
             if ob.daily_loss_hit(equity)[0]:
                 tg(f"Skipped {n}: daily loss limit reached"); continue
-            o, err = buy(con["symbol"], ob.RISK * equity)
+            o, err = buy(con["symbol"], ob.RISK * equity, stop, tgts[1][0])
             if not o:
                 tg(f"Skipped {n}: {err}\n{plan}"); continue
             entry.update(qty=int(float(o["filled_qty"])), fill=float(o["filled_avg_price"]))
@@ -344,11 +386,47 @@ def run(d, replay=False):
         if not replay and open_t: manage(open_t, d, m)
         m += 5
     if replay:
-        tg(f"[replay {d}] {len(trades)} plays. Done."); return
+        tot = 0.0
+        for t in trades:
+            r = replay_outcome(d, t)
+            if not r: log(f"[replay] {t['name']}: no option bars to score"); continue
+            ret, why, tx, e, xp = r; usd = ob.RISK * 10000 * ret; tot += usd
+            tg(f"[replay] {t['name']} exit {tx} ({why}): option ${e:.2f} -> ${xp:.2f}, {ret:+.0%} after costs = {usd:+,.0f} on a $10k account")
+        tg(f"[replay {d}] {len(trades)} plays, total {tot:+,.0f} ({tot / 100:+.2f}% of $10k)"); return
+    finish(open_t, d, len(trades))
+
+
+def finish(open_t, d, n_trades):
     while open_t and now() < at(d, 945):
+        if out_of_time():
+            log("run time limit: handing off open positions to the next scheduled run"); return
         manage(open_t, d, bar_start(now()) - 5); time.sleep(30)
     for t in list(open_t): exit_trade(t, open_t, "15:45 close")
-    tg(f"Flow bot end of day: {len(trades)} plays. Virtual account ${ob.sizing_equity(0):,.2f}")
+    if now() >= at(d, 945):
+        tg(f"Flow bot end of day: {n_trades} plays. Virtual account ${ob.sizing_equity(0):,.2f}")
+
+
+def replay_outcome(d, t):
+    """Walk the rest of the day with the live exit rules; price the option from its 5-min trade bars."""
+    sb = stock_bars([t["name"]], d, "sip")[t["name"]]
+    js = get(DATA, "/v1beta1/options/bars", symbols=t["occ"], timeframe="5Min", start=at(d, 570).isoformat(),
+             end=at(d, 960).isoformat(), limit=10000)
+    ob_ = {bar_start(datetime.fromisoformat(x["t"].replace("Z", "+00:00")).astimezone(ET)): x
+           for x in (js.get("bars") or {}).get(t["occ"], [])}
+    tin = t["m"] + 5; ks = sorted(k for k in ob_ if k >= tin)
+    if not ks: return None
+    e = ob_[ks[0]]["o"]; side = t["side"]; why, xm, nxt = "15:45 close", 940, False
+    for k in sorted(k for k in sb if tin <= k <= 940):
+        b = sb[k]
+        if side * ((b["l"] if side > 0 else b["h"]) - t["stop"]) <= 0: why, xm = f"stop {t['stop']:.2f}", k; break
+        if side * ((b["h"] if side > 0 else b["l"]) - t["t2"]) >= 0: why, xm = f"target {t['t2']:.2f}", k; break
+        if (b["c"] > b["vwap"]) != (side == 1): why, xm, nxt = "back across VWAP", k, True; break
+    if nxt:
+        later = [k for k in ob_ if k > xm]; xp = ob_[min(later)]["o"] if later else ob_[max(k for k in ob_ if k <= xm)]["c"]
+    else:
+        xp = ob_[max(k for k in ob_ if k <= max(xm, ks[0]))]["c"]
+    hs = lambda q: max(0.02, 0.03 * q)
+    return (max(0.0, xp - hs(xp)) - (e + hs(e))) / (e + hs(e)), why, f"{xm // 60}:{xm % 60:02d}", e, xp
 
 
 def manage(open_t, d, m):
@@ -380,9 +458,15 @@ def main(phase, arg=None):
     if not cal or cal[0]["date"] != d.isoformat():
         log("market closed today"); return
     if phase == "auto":
-        if bar_start(now()) > SCAN_LAST + LAG:
-            log("past the scan window; nothing to start"); return
+        ob.account()  # paper-only check
+        if now() >= at(d, 960):
+            log("market closed for the day"); return
+        if bar_start(now()) > SCAN_LAST + 5 + LAG:  # scanning is over: manage whatever is open, close at 15:45
+            ot = open_entries(d); log(f"after the scan window: {len(ot)} open flow positions")
+            finish(ot, d, len(today_entries(d))); return
         run(d)
+    elif phase == "status":
+        ob.account(); log(f"today's plays: {today_entries(d)}; open: {open_entries(d)}")
 
 
 if __name__ == "__main__":

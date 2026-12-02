@@ -51,4 +51,7 @@ jobs:
           FLOW_LAG_MIN: "16"
           DAILY_LOSS_LIMIT: "0.03"
           RUN_LIMIT_MIN: "340"
+          EXIT_MODE: "option"
+          TP_PCT: "1.0"
+          SL_PCT: "0.5"
         run: python flow_bot.py "${{ inputs.phase || 'auto' }}" "${{ inputs.day }}"

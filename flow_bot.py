@@ -254,14 +254,21 @@ def build_levels(n, d, sb, m, cs, daily, pm):
     return {k: v for k, v in L.items() if v}
 
 
+MOVING = ("VWAP", "9 EMA (5-min)", "20 EMA (5-min)")
+
+
 def stop_targets(levels, price, side):
-    gap = price * 0.0015
+    """Stop: the first fixed level beyond VWAP (a 5-min close back across VWAP already exits the trade, so a stop
+    inside VWAP would only catch noise; moving averages are not used as stops). Targets: the next two levels."""
+    gap = price * 0.0015; vw = levels.get("VWAP", price)
     below = sorted(((v, k) for k, v in levels.items() if v < price - gap), reverse=True)
     above = sorted((v, k) for k, v in levels.items() if v > price + gap)
     if side == 1:
-        stop = below[0] if below else (price * 0.995, "0.5% below entry"); tg_ = above[:2]
+        st = [x for x in below if x[1] not in MOVING and x[0] < vw - gap]
+        stop = st[0] if st else (min(price, vw) * 0.995, "0.5% below VWAP"); tg_ = above[:2]
     else:
-        stop = above[0] if above else (price * 1.005, "0.5% above entry"); tg_ = below[:2]
+        st = [x for x in above if x[1] not in MOVING and x[0] > vw + gap]
+        stop = st[0] if st else (max(price, vw) * 1.005, "0.5% above VWAP"); tg_ = below[:2]
     while len(tg_) < 2:
         last = tg_[-1][0] if tg_ else price
         tg_.append((last + side * price * 0.005, "+0.5% step"))

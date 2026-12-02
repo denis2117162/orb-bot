@@ -405,6 +405,23 @@ def open_entries(d):
     return [dict(e, qty=held[e["occ"]]) for e in today_entries(d) if held.get(e["occ"], 0) > 0]
 
 
+def hand_off():
+    """Start the next run before this one stops (GitHub's own schedule can run hours late). The new run waits in
+    the workflow's queue and takes over as soon as this one exits."""
+    tok, repo = os.environ.get("GITHUB_TOKEN"), os.environ.get("GITHUB_REPOSITORY")
+    if not tok or not repo:
+        log("no GitHub token: relying on the scheduled runs to take over"); return
+    import json, urllib.request
+    try:
+        r = urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/workflows/flow-bot.yml/dispatches",
+                                   data=json.dumps({"ref": "main", "inputs": {"phase": "auto", "day": ""}}).encode(),
+                                   method="POST", headers={"Authorization": f"Bearer {tok}",
+                                                           "Accept": "application/vnd.github+json"})
+        urllib.request.urlopen(r, timeout=30); log("queued the next run to take over")
+    except Exception as e:
+        tg(f"Flow bot: could not queue the afternoon run ({e}); open positions rely on the scheduled backup runs")
+
+
 def out_of_time():
     return time.time() - T_START > RUN_LIMIT
 
@@ -433,7 +450,7 @@ def run(d, replay=False):
     while m <= SCAN_LAST:
         if not replay:
             if out_of_time():
-                log("run time limit: handing off to the next scheduled run"); return
+                log("run time limit: handing off to the next run"); hand_off(); return
             ready = at(d, m + 5) + timedelta(minutes=LAG, seconds=20)
             if now() < ready: wait(ready, open_t, d)
             elif now() > ready + timedelta(minutes=10):  # started late: skip bars that are too old to act on
@@ -531,7 +548,7 @@ def finish(open_t, d, n_trades):
     had = bool(open_t)
     while open_t and now() < at(d, 945):
         if out_of_time():
-            log("run time limit: handing off open positions to the next scheduled run"); return
+            log("run time limit: handing off open positions to the next run"); hand_off(); return
         manage(open_t, d, bar_start(now()) - 5); time.sleep(30)
     for t in list(open_t): exit_trade(t, open_t, "15:45 close")
     if had and not open_t:
@@ -668,8 +685,8 @@ def main(phase, arg=None):
         ob.account()  # paper-only check
         if now() >= at(d, 960):
             log("market closed for the day"); return
-        if now() < at(d, 510):
-            log("too early (starts after 8:30 ET)"); return
+        if now() < at(d, 525):  # started early (the 7:07 cron): wait for 8:45, then build the baselines
+            log("early start: waiting until 8:45 ET"); ob.sleep_until(at(d, 525))
         if bar_start(now()) > SCAN_LAST + 5 + LAG:  # scanning is over: manage whatever is open, close at 15:45
             ot = open_entries(d); log(f"after the scan window: {len(ot)} open flow positions")
             finish(ot, d, len(today_entries(d))); return

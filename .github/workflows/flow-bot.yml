@@ -1,10 +1,10 @@
 name: Flow bot (paper)
 
 # Times are UTC for Eastern STANDARD time; move every cron one hour earlier on 2027-03-14.
-# The first run to start (about 9:07 ET) builds the 20-day flow baselines, then scans 10:00-14:15 ET and manages
-# positions. A job can only run 6 hours, so it hands off around 14:45 ET; the queued afternoon run picks up today's
-# positions from the paper account (stop and target are stored in each order's id) and closes everything at 15:45 ET.
-# Extra start times are backups because GitHub's scheduler can run late or skip.
+# The first run to start waits until 8:45 ET, loads the 20-day flow baselines, scans 9:30-13:55 bars and manages
+# positions. A job can only run 6 hours, so before it stops it queues the next run itself (workflow_dispatch), which
+# picks up today's positions from the paper account and closes everything at 15:45 ET. The extra start times are
+# backups because GitHub's scheduler can run late or skip; extra queued runs just find nothing to do.
 # The bot keeps 20+ days of per-bar flow totals (derived numbers only) in the Actions cache (flowbase.json) so the
 # morning start doesn't re-download a month of option trades; the 4:20 pm run adds each day.
 # Manual: phase "record" with day "YYYY-MM-DD:YYYY-MM-DD" backfills the history;
@@ -12,8 +12,9 @@ name: Flow bot (paper)
 # (no orders, nothing sent to Telegram, results in the run log); "status" lists today's plays.
 on:
   schedule:
+    - cron: "7 12 * * 1-5"    # 7:07 ET: GitHub's schedule can run 2+ hours late (it did on 2026-12-02), so start early
+    - cron: "7 13 * * 1-5"
     - cron: "7 14 * * 1-5"
-    - cron: "37 14 * * 1-5"
     - cron: "7 15 * * 1-5"
     - cron: "37 19 * * 1-5"
     - cron: "7 20 * * 1-5"
@@ -26,6 +27,10 @@ on:
       day:
         description: "YYYY-MM-DD or YYYY-MM-DD:YYYY-MM-DD for replay"
         default: ""
+
+permissions:
+  contents: read
+  actions: write   # lets a run queue the next one (hand-off)
 
 concurrency:
   group: ${{ (github.event_name == 'schedule' || inputs.phase == 'auto') && 'flow-trading' || format('flow-{0}', inputs.phase) }}
@@ -48,6 +53,7 @@ jobs:
           restore-keys: flowbase-
       - name: Flow bot
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           ALPACA_KEY_ID: ${{ secrets.ALPACA_KEY_ID }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ inputs.phase != 'replay' && secrets.TELEGRAM_BOT_TOKEN || '' }}

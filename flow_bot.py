@@ -191,23 +191,34 @@ def net_flow(bars, cs, price, m):
     return net, cb, pb, seen
 
 
+_DAY = {}
+
+
+def day_data(dd):
+    """A past day's stock bars and, per name, (contracts, flow bars for the whole day). Cached for multi-day replays."""
+    if dd not in _DAY:
+        sb = stock_bars(NAMES, dd, "sip"); exp = week_expiry(dd); per = {}
+        for n in NAMES:
+            if not sb.get(n): continue
+            op = sb[n][min(sb[n])]["o"]; cs = contracts(n, exp, op * 0.95, op * 1.05, dd)
+            if cs: per[n] = (cs, Flow().pull([c["symbol"] for c in cs], at(dd, 570), at(dd, 960)))
+        _DAY[dd] = (sb, per)
+    return _DAY[dd]
+
+
 def baselines(d, flowlog=True):
     """Median |net flow| per name and bar over the prior 20 trading days (same rules as the backtest)."""
     cal = get(TRADE, "/v2/calendar", start=(d - timedelta(days=40)).isoformat(), end=(d - timedelta(days=1)).isoformat())
     days = [date.fromisoformat(x["date"]) for x in cal][-20:]
     hist = {n: {} for n in NAMES}; t0 = time.time()
     for dd in days:
-        sb = stock_bars(NAMES, dd, "sip"); exp = week_expiry(dd)
-        for n in NAMES:
-            if not sb.get(n): continue
-            op = sb[n][min(sb[n])]["o"]; cs = contracts(n, exp, op * 0.95, op * 1.05, dd)
-            if not cs: continue
-            bars = Flow().pull([c["symbol"] for c in cs], at(dd, 570), at(dd, 960))
+        sb, per = day_data(dd)
+        for n, (cs, bars) in per.items():
             for m in range(SCAN_FIRST, SCAN_LAST + 1, 5):
                 if m in sb[n]:
                     net, _, _, seen = net_flow(bars, cs, sb[n][m]["c"], m)
                     if seen: hist[n].setdefault(m, []).append(abs(net))
-        if flowlog: log(f"baseline day {dd} done ({(time.time() - t0) / 60:.1f} min)")
+        if flowlog and time.time() - t0 > 5: log(f"baseline day {dd} done ({(time.time() - t0) / 60:.1f} min)")
     return {n: {m: statistics.median(v) for m, v in hm.items() if len(v) >= 10} for n, hm in hist.items()}
 
 
@@ -258,6 +269,21 @@ def stop_targets(levels, price, side):
 
 
 # ------------------------------------------------------------------ orders (paper)
+def affordable(cs, want, price, budget):
+    """At-the-money first; if one contract costs more than MIN_ONE_MULT x budget, try up to 2 strikes further out."""
+    same = [c for c in cs if c["type"] == want]
+    atm = min(same, key=lambda c: abs(float(c["strike_price"]) - price))
+    k0 = float(atm["strike_price"])
+    out = sorted([c for c in same if (float(c["strike_price"]) > k0 if want == "call" else float(c["strike_price"]) < k0)],
+                 key=lambda c: abs(float(c["strike_price"]) - k0))[:2]
+    last = ""
+    for c in [atm] + out:
+        bid, ask = ob.option_quote(c["symbol"])
+        if ask <= 0: last = "no quote"; continue
+        if ask * 100 <= ob.MIN_ONE_MULT * budget: return c, ""
+        last = f"one contract ${ask * 100:,.0f} vs ${budget:,.0f} budget"
+    return None, last
+
 def buy(occ, budget, stop, t2):
     bid, ask = ob.option_quote(occ)
     if ask <= 0: return None, "no quote"
@@ -343,12 +369,16 @@ def run(d, replay=False):
         for n in NAMES:
             if (n in done_names or len(trades) >= MAX_TRADES or m not in sb.get(n, {}) or mn not in sb.get(n, {})
                     or mn not in sb.get("SPY", {}) or m not in base.get(n, {})): continue
-            if n not in cs_cache:
-                op = sb[n][min(sb[n])]["o"]; cs_cache[n] = contracts(n, exp, op * 0.95, op * 1.05, d)
+            if replay:
+                if n not in day_data(d)[1]: continue
+                cs_cache[n], fb = day_data(d)[1][n]; fbars.update(fb)
+            else:
+                if n not in cs_cache:
+                    op = sb[n][min(sb[n])]["o"]; cs_cache[n] = contracts(n, exp, op * 0.95, op * 1.05, d)
+                if not cs_cache[n]: continue
+                fb = flow.pull([c["symbol"] for c in cs_cache[n]], at(d, m if n in warmed else 570), at(d, m + 5))
+                fbars.update(fb); warmed.add(n)  # first pull starts at the open so the tick test has history
             cs = cs_cache[n]
-            if not cs: continue
-            fb = flow.pull([c["symbol"] for c in cs], at(d, m if n in warmed else 570), at(d, m + 5)); fbars.update(fb)
-            warmed.add(n)  # first pull starts at the open so the tick test has history
             net, cb, pb, _ = net_flow(fbars, cs, sb[n][m]["c"], m); b0 = base[n][m]
             if b0 <= 0: continue
             side = 1 if (net >= 3 * b0 and cb >= 2 * pb) else -1 if (net <= -3 * b0 and pb >= 2 * cb) else 0
@@ -377,7 +407,13 @@ def run(d, replay=False):
                 tg("[replay] " + plan); trades.append(entry); done_names.add(n); continue
             if ob.daily_loss_hit(equity)[0]:
                 tg(f"Skipped {n}: daily loss limit reached"); continue
-            o, err = buy(con["symbol"], ob.RISK * equity, stop, tgts[1][0])
+            con2, err = affordable(cs_cache[n], want, price, ob.RISK * equity)
+            if not con2:
+                tg(f"Skipped {n}: too expensive at this size ({err})\n{plan}"); done_names.add(n); continue
+            if con2["symbol"] != con["symbol"]:
+                plan += f"\nUsing {float(con2['strike_price']):g} strike instead (at-the-money too expensive at 3%)"
+                entry["occ"] = con2["symbol"]
+            o, err = buy(entry["occ"], ob.RISK * equity, stop, tgts[1][0])
             if not o:
                 tg(f"Skipped {n}: {err}\n{plan}"); continue
             entry.update(qty=int(float(o["filled_qty"])), fill=float(o["filled_avg_price"]))
@@ -386,24 +422,27 @@ def run(d, replay=False):
         if not replay and open_t: manage(open_t, d, m)
         m += 5
     if replay:
-        tot = 0.0
+        tot, res = 0.0, []
         for t in trades:
             r = replay_outcome(d, t)
             if not r: log(f"[replay] {t['name']}: no option bars to score"); continue
             ret, why, tx, e, xp = r; usd = ob.RISK * 10000 * ret; tot += usd
+            res.append((d, t["name"], "CALL" if t["side"] > 0 else "PUT", f"{at(d, t['m'] + 5):%H:%M}", tx, why, e, xp, ret))
             tg(f"[replay] {t['name']} exit {tx} ({why}): option ${e:.2f} -> ${xp:.2f}, {ret:+.0%} after costs = {usd:+,.0f} on a $10k account")
-        tg(f"[replay {d}] {len(trades)} plays, total {tot:+,.0f} ({tot / 100:+.2f}% of $10k)"); return
+        tg(f"[replay {d}] {len(trades)} plays, total {tot:+,.0f} ({tot / 100:+.2f}% of $10k)"); return res
+    tg(f"Flow bot scan done for today: {len(trades)} plays, {len(open_t)} still open (managed until 15:45)")
     finish(open_t, d, len(trades))
 
 
 def finish(open_t, d, n_trades):
+    had = bool(open_t)
     while open_t and now() < at(d, 945):
         if out_of_time():
             log("run time limit: handing off open positions to the next scheduled run"); return
         manage(open_t, d, bar_start(now()) - 5); time.sleep(30)
     for t in list(open_t): exit_trade(t, open_t, "15:45 close")
-    if now() >= at(d, 945):
-        tg(f"Flow bot end of day: {n_trades} plays. Virtual account ${ob.sizing_equity(0):,.2f}")
+    if had and not open_t:
+        tg(f"Flow bot: all positions closed ({n_trades} plays today). Virtual account ${ob.sizing_equity(0):,.2f}")
 
 
 def replay_outcome(d, t):
@@ -452,15 +491,31 @@ def exit_trade(t, open_t, why):
 
 def main(phase, arg=None):
     if phase == "replay":
-        run(date.fromisoformat(arg), replay=True); return
+        a, b = (arg.split(":") + [arg])[:2]  # one day, or a range "YYYY-MM-DD:YYYY-MM-DD"
+        cal = get(TRADE, "/v2/calendar", start=a, end=b); allr = []
+        for x in cal:
+            if x.get("close", "16:00") != "16:00": log(f"{x['date']}: early close, skipped"); continue
+            allr += run(date.fromisoformat(x["date"]), replay=True) or []
+        if allr:
+            rets = [r[-1] for r in allr]
+            log("REPLAY TABLE (day, name, side, entry, exit, why, option in, option out, return after costs):")
+            for r in allr: log("  " + " | ".join([str(r[0]), r[1], r[2], r[3], r[4], r[5], f"{r[6]:.2f}", f"{r[7]:.2f}", f"{r[8]:+.0%}"]))
+            log(f"REPLAY SUMMARY {a}..{b}: {len(rets)} plays, win {sum(x > 0 for x in rets) / len(rets):.0%}, "
+                f"avg {sum(rets) / len(rets):+.1%}, median {statistics.median(rets):+.1%}, "
+                f"P&L at 3% of $10k per play {sum(rets) * ob.RISK * 10000:+,.0f}")
+        return
     d = now().date()
     cal = get(TRADE, "/v2/calendar", start=d.isoformat(), end=d.isoformat())
     if not cal or cal[0]["date"] != d.isoformat():
         log("market closed today"); return
+    if cal[0].get("close", "16:00") != "16:00":
+        log("early-close day: the flow bot does not trade"); return
     if phase == "auto":
         ob.account()  # paper-only check
         if now() >= at(d, 960):
             log("market closed for the day"); return
+        if now() < at(d, 510):
+            log("too early (starts after 8:30 ET)"); return
         if bar_start(now()) > SCAN_LAST + 5 + LAG:  # scanning is over: manage whatever is open, close at 15:45
             ot = open_entries(d); log(f"after the scan window: {len(ot)} open flow positions")
             finish(ot, d, len(today_entries(d))); return

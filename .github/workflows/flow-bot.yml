@@ -1,19 +1,30 @@
 name: Flow bot (paper)
 
-# Manual runs only for now. "replay YYYY-MM-DD" runs the whole pipeline on a past day and posts the plays it would
-# have made (no orders). The schedule gets added when this bot replaces the ORB bot.
+# Times are UTC for Eastern STANDARD time; move every cron one hour earlier on 2027-03-14.
+# The first run to start (about 9:07 ET) builds the 20-day flow baselines, then scans 10:00-14:15 ET and manages
+# positions. A job can only run 6 hours, so it hands off around 14:45 ET; the queued afternoon run picks up today's
+# positions from the paper account (stop and target are stored in each order's id) and closes everything at 15:45 ET.
+# Extra start times are backups because GitHub's scheduler can run late or skip.
+# Manual: phase "replay" with day "YYYY-MM-DD" or "YYYY-MM-DD:YYYY-MM-DD" runs the whole pipeline on past days
+# (no orders, nothing sent to Telegram, results in the run log); "status" lists today's plays.
 on:
+  schedule:
+    - cron: "7 14 * * 1-5"
+    - cron: "37 14 * * 1-5"
+    - cron: "7 15 * * 1-5"
+    - cron: "37 19 * * 1-5"
+    - cron: "7 20 * * 1-5"
   workflow_dispatch:
     inputs:
       phase:
-        description: "replay or auto"
+        description: "replay, auto or status"
         default: "replay"
       day:
-        description: "YYYY-MM-DD for replay"
+        description: "YYYY-MM-DD or YYYY-MM-DD:YYYY-MM-DD for replay"
         default: ""
 
 concurrency:
-  group: flow-${{ inputs.phase }}
+  group: ${{ (github.event_name == 'schedule' || inputs.phase == 'auto') && 'flow-trading' || format('flow-{0}', inputs.phase) }}
   cancel-in-progress: false
 
 jobs:
@@ -34,9 +45,10 @@ jobs:
           MODE: PAPER
           RISK_PER_TRADE: "0.03"
           VIRTUAL_START: "10000"
-          VIRTUAL_SINCE: "2026-12-03"
+          VIRTUAL_SINCE: "2026-12-02"
           MIN_ONE_MULT: "1.5"
           MAX_TRADES: "3"
           FLOW_LAG_MIN: "16"
           DAILY_LOSS_LIMIT: "0.03"
-        run: python flow_bot.py "${{ inputs.phase }}" "${{ inputs.day }}"
+          RUN_LIMIT_MIN: "340"
+        run: python flow_bot.py "${{ inputs.phase || 'auto' }}" "${{ inputs.day }}"

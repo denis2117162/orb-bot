@@ -5,22 +5,8 @@ name: ORB options bot (paper)
 # the first to start waits for 9:35 ET and enters; later ones queue behind it (one trading run at a time) and
 # take over managing positions; the run that reaches 15:45 ET closes everything.
 on:
-  schedule:
-    - cron: "7 12 * * 1-5"
-    - cron: "37 12 * * 1-5"
-    - cron: "7 13 * * 1-5"
-    - cron: "37 13 * * 1-5"
-    - cron: "7 14 * * 1-5"
-    - cron: "7 16 * * 1-5"
-    - cron: "37 16 * * 1-5"
-    - cron: "7 17 * * 1-5"
-    - cron: "37 17 * * 1-5"
-    - cron: "7 18 * * 1-5"
-    - cron: "37 18 * * 1-5"
-    - cron: "7 19 * * 1-5"
-    - cron: "37 19 * * 1-5"
-    - cron: "7 20 * * 1-5"
-    - cron: "37 20 * * 1-5"
+  # Schedule removed 2026-12-02: the flow bot (flow-bot.yml) is now the bot's strategy (Denis, 2026-12-01).
+  # Restore the cron lines from git history to bring the ORB bot back.
   workflow_dispatch:
     inputs:
       phase:

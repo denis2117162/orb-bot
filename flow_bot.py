@@ -42,6 +42,11 @@ T_START = time.time(); RUN_LIMIT = float(os.environ.get("RUN_LIMIT_MIN", "340"))
 OCC = re.compile(r"^([A-Z]+)(\d{6})([CP])(\d{8})$")
 
 
+def ts(x):
+    """Alpaca timestamp (Z or offset, up to nanoseconds) -> ET datetime."""
+    return datetime.fromisoformat(re.sub(r"(\.\d{6})\d+", r"\1", x.replace("Z", "+00:00"))).astimezone(ET)
+
+
 def bar_start(t):  # minutes since midnight, floored to 5
     m = t.hour * 60 + t.minute
     return m - m % 5
@@ -170,7 +175,7 @@ class Flow:
                         sg = self.sign.get(s, 0) if prev is None or pr == prev else (1 if pr > prev else -1)
                         if prev is None or pr != prev: self.lastp[s] = pr
                         self.sign[s] = sg
-                        m = bar_start(datetime.fromisoformat(x["t"][:26].rstrip("Z") + "+00:00").astimezone(ET))
+                        m = bar_start(ts(x["t"]))
                         b = bars.setdefault((s, m), [0.0, 0.0])
                         if c in MULTI: continue
                         prem = pr * sz * 100
@@ -317,7 +322,7 @@ def buy(occ, budget, stop, t2):
 
 def sell(occ, qty, why):
     o = req("POST", TRADE + "/v2/orders", {"symbol": occ, "qty": str(qty), "side": "sell", "type": "market",
-                                           "time_in_force": "day", "client_order_id": f"flow-x-{why[:10]}-{int(time.time())}"})
+                                           "time_in_force": "day", "client_order_id": f"flow-x-{re.sub('[^A-Za-z0-9]', '', why)[:12]}-{int(time.time())}"})
     return ob.wait_fill(o["id"], 60)
 
 
@@ -333,7 +338,7 @@ def today_entries(d):
             stop = float(next(x[1:] for x in parts if x.startswith("s"))); t2 = float(next(x[1:] for x in parts if x.startswith("t")))
         except StopIteration:
             continue
-        ft = datetime.fromisoformat((o.get("filled_at") or o.get("updated_at") or o["submitted_at"])[:26].rstrip("Z") + "+00:00").astimezone(ET)
+        ft = ts(o.get("filled_at") or o.get("updated_at") or o["submitted_at"])
         out.append({"name": mt.group(1), "side": 1 if mt.group(3) == "C" else -1, "occ": o["symbol"], "stop": stop,
                     "t2": t2, "qty": int(float(o["filled_qty"])), "fill": float(o["filled_avg_price"]), "m": bar_start(ft)})
     return out
@@ -442,7 +447,7 @@ def run(d, replay=False):
             entry.update(qty=int(float(o["filled_qty"])), fill=float(o["filled_avg_price"]))
             tg(f"ENTRY {entry['qty']}x @ ${entry['fill']:.2f}\n{plan}")
             trades.append(entry); open_t.append(entry); done_names.add(n)
-        if not replay and open_t: manage(open_t, d, m)
+        if not replay and open_t: manage(open_t, d, mn)
         m += 5
     if replay:
         tot, res = 0.0, []

@@ -283,7 +283,7 @@ def record(days):
     cache = load_base()
     for dd in days:
         cache[dd.isoformat()] = day_absnet(dd); log(f"recorded {dd}")
-        _DAY.pop(dd, None)
+        _DAY.pop(dd, None); save_base(cache)  # saved after every day, so a cut-off run keeps what it did
     save_base(cache)
 
 

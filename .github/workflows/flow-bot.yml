@@ -1,0 +1,42 @@
+name: Flow bot (paper)
+
+# Manual runs only for now. "replay YYYY-MM-DD" runs the whole pipeline on a past day and posts the plays it would
+# have made (no orders). The schedule gets added when this bot replaces the ORB bot.
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: "replay or auto"
+        default: "replay"
+      day:
+        description: "YYYY-MM-DD for replay"
+        default: ""
+
+concurrency:
+  group: flow-${{ inputs.phase }}
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Flow bot
+        env:
+          ALPACA_KEY_ID: ${{ secrets.ALPACA_KEY_ID }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          MODE: PAPER
+          RISK_PER_TRADE: "0.03"
+          VIRTUAL_START: "10000"
+          VIRTUAL_SINCE: "2026-12-03"
+          MIN_ONE_MULT: "1.5"
+          MAX_TRADES: "3"
+          FLOW_LAG_MIN: "16"
+          DAILY_LOSS_LIMIT: "0.03"
+        run: python flow_bot.py "${{ inputs.phase }}" "${{ inputs.day }}"

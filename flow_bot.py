@@ -603,6 +603,197 @@ def run(d, replay=False):
     finish(open_t, d, len(trades))
 
 
+# ------------------------------------------------------------------ Astro model (SIGNAL_MODE=model)
+# A logistic model of "looks like an Astro post" for each name, side and 5-min bar, trained on 112 of Astro's posted
+# plays over 10 days (research repo: astro_learn2.py / astro_export.py; leave-one-day-out it caught 29% of their
+# posts at ~30 alerts a day, AUC 0.84). Inputs are the option tape across ALL of a name's contracts (stocks: expiring
+# within 16 days, strikes within 10%; SPY/QQQ: within 2 days, 2%) plus the stock's chart.
+SIGNAL_MODE = os.environ.get("SIGNAL_MODE", "model")
+MODEL_NAMES = [x.strip() for x in os.environ.get("MODEL_NAMES", "").split(",") if x.strip()] or \
+    list(dict.fromkeys(ALL + ["MSTR", "LITE", "DELL", "ORCL", "ANT"]))
+ISO = set("Sbd")
+
+
+def load_model():
+    import json
+    m = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "astro_model.json")))
+    m["th"] = float(os.environ.get("MODEL_THRESHOLD") or m["thresholds"][os.environ.get("MODEL_ALERTS", "12")])
+    return m
+
+
+class Tape:
+    """Per contract per 5-min bar: [buy premium, sell premium, big (>= $10k) buy premium, ISO buy premium], tick test,
+    multi-leg / stock-tied prints left out, cancels dropped: the same tape the model was trained on."""
+    def __init__(self): self.lastp, self.sign, self.bars = {}, {}, {}
+
+    def pull(self, syms, t0, t1):
+        for i in range(0, len(syms), 100):
+            tok = None
+            while True:
+                p = dict(symbols=",".join(syms[i:i + 100]), start=t0.isoformat(), end=t1.isoformat(), limit=10000, sort="asc")
+                if tok: p["page_token"] = tok
+                js = get(DATA, "/v1beta1/options/trades", **p)
+                for sy, tl in (js.get("trades") or {}).items():
+                    for x in tl:
+                        c = x.get("c", "")
+                        if c in CANCEL: continue
+                        pr, sz = float(x["p"]), int(x["s"]); prev = self.lastp.get(sy)
+                        sg = self.sign.get(sy, 0) if prev is None or pr == prev else (1 if pr > prev else -1)
+                        if prev is None or pr != prev: self.lastp[sy] = pr
+                        self.sign[sy] = sg
+                        if c in MULTI or sg == 0: continue
+                        prem = pr * sz * 100; b = self.bars.setdefault((sy, bar_start(ts(x["t"]))), [0.0, 0.0, 0.0, 0.0])
+                        if sg > 0:
+                            b[0] += prem
+                            if prem >= BIG: b[2] += prem
+                            if c in ISO: b[3] += prem
+                        else:
+                            b[1] += prem
+                tok = js.get("next_page_token")
+                if not tok: break
+
+
+def chain(n, d, price, replay):
+    pct, days = (0.02, 2) if is_index(n) else (0.10, 16); out = {}
+    for status in (("inactive", "active") if replay else ("active",)):
+        tok = None
+        while True:
+            p = dict(underlying_symbols=n, expiration_date_gte=d.isoformat(), expiration_date_lte=(d + timedelta(days=days)).isoformat(),
+                     strike_price_gte=f"{price * (1 - pct):.2f}", strike_price_lte=f"{price * (1 + pct):.2f}", limit=1000, status=status)
+            if tok: p["page_token"] = tok
+            js = get(TRADE, "/v2/options/contracts", **p)
+            for c in js.get("option_contracts") or []: out[c["symbol"]] = 1 if c["type"] == "call" else -1
+            tok = js.get("next_page_token")
+            if not tok: break
+    return out
+
+
+def model_features(n, side, m, tape, ch, sb, hist):
+    """The model's inputs for name n, side (+1 calls / -1 puts), flow bar m (same definitions as training)."""
+    def flow(sd):
+        tot = [0.0, 0.0, 0.0, 0.0]
+        for sy, s_ in ch.items():
+            if s_ != sd: continue
+            for mm in (m - 10, m - 5, m):
+                b = tape.bars.get((sy, mm))
+                if b:
+                    for i in range(4): tot[i] += b[i]
+        return tot
+    mine, oth = flow(side), flow(-side)
+    b = sb[n]; spy = sb.get("SPY", {})
+    if m not in b: return None
+    c = b[m]["c"]; earlier = [k for k in b if k < m]
+    orr = [b[k] for k in (570, 575, 580) if k in b and k <= m]
+    orh, orl = max(x["h"] for x in orr), min(x["l"] for x in orr)
+    clip = lambda v: max(-0.05, min(0.05, v)) * 100
+    mom = lambda k: clip(side * (c / b[m - k]["c"] - 1)) if (m - k) in b else 0.0
+    l_buy = math.log1p(mine[0]); h = hist.setdefault(n, [])
+    rel = l_buy - (statistics.median(h) if h else l_buy)
+    spy_c = spy.get(m, {}).get("c"); spy_c15 = spy.get(m - 15, {}).get("c"); spy_r = spy.get(m, {}).get("ret0", 0.0)
+    f = {"l_buy": l_buy, "l_buy_rel": rel, "l_dom": math.log(max(1e-3, min(1e3, mine[0] / (oth[0] + 1e4)))),
+         "l_iso": math.log1p(mine[3]), "l_big": math.log1p(mine[2]), "mom15": mom(15), "mom30": mom(30),
+         "newext": float(bool(earlier) and ((b[m]["h"] > max(b[k]["h"] for k in earlier)) if side > 0 else (b[m]["l"] < min(b[k]["l"] for k in earlier)))),
+         "or_break": float((c > orh) if side > 0 else (c < orl)), "vwap_ok": float((c > b[m]["vwap"]) == (side > 0)),
+         "rs": clip(side * (b[m]["ret0"] - (0.0 if is_index(n) else spy_r))),
+         "spy_mom15": clip(side * (spy_c / spy_c15 - 1)) if spy_c and spy_c15 else 0.0,
+         "mkt_dir": clip(side * spy_r), "is_index": float(is_index(n)), "tod": (m - 570) / 60}
+    f["_buy"], f["_oth"] = mine[0], oth[0]
+    return f
+
+
+def model_score(M, f):
+    z = M["intercept"] + sum(w * (f[k] - mu) / sd for k, w, mu, sd in zip(M["features"], M["coef"], M["mean"], M["std"]))
+    return 1 / (1 + math.exp(-z))
+
+
+def run_model(d, replay=False):
+    M = load_model(); names = MODEL_NAMES
+    a = ob.account() if not replay else {"equity": "10000"}
+    equity = ob.sizing_equity(float(a["equity"])) if not replay else 10000.0
+    log(f"flow bot (Astro model) {'REPLAY ' if replay else ''}{d}: {len(names)} names, threshold {M['th']:.3f}, lag {LAG} min")
+    if not replay:
+        tg(f"Flow bot on (paper, Astro model): watching {', '.join(names)}. Plays when the option tape looks like Astro's "
+           f"posts (score >= {M['th']:.2f}); max {MAX_TRADES} plays, {ob.RISK:.0%} of ${equity:,.0f} each. "
+           f"Free data: flow read {LAG} min late, first read about {at(d, SCAN_FIRST + 5 + LAG):%H:%M} ET.")
+    tape, chains, hist = Tape(), {}, {}
+    trades, open_t, done_names, last_lean = [], [], set(), None
+    if not replay:
+        trades = today_entries(d); open_t = open_entries(d); done_names = {t["name"] for t in trades}
+    m = SCAN_FIRST
+    while m <= SCAN_LAST:
+        if not replay:
+            if out_of_time():
+                log("run time limit: handing off to the next run"); hand_off(); return
+            ready = at(d, m + 5) + timedelta(minutes=LAG, seconds=20)
+            if now() < ready: wait(ready, open_t, d)
+            elif now() > ready + timedelta(minutes=10):
+                m += 5; continue
+        mn = min(955, 5 * ((m + 5 + LAG) // 5) - 5)
+        feed = "sip" if replay or LAG == 0 else "iex"
+        sb = stock_bars(list(dict.fromkeys(names + ["SPY", "QQQ"] + SECTORS + ["VIXY"])), d, feed, end=at(d, mn + 5))
+        if not chains:  # first bar: every contract the model reads, around the opening price
+            for n in names:
+                if sb.get(n): chains[n] = chain(n, d, sb[n][min(sb[n])]["o"], replay)
+            allsyms = [sy for ch in chains.values() for sy in ch]
+            log(f"tape: {len(allsyms)} contracts across {len(chains)} names")
+            if replay: tape.pull(allsyms, at(d, 570), at(d, SCAN_LAST + 10))
+        if not replay: tape.pull(allsyms, at(d, 570 if m == SCAN_FIRST or not tape.bars else m), at(d, m + 5))
+        lean, why = desk_lean(sb, mn) if mn in sb.get("SPY", {}) else (0, "")
+        w = lean_word(lean)
+        if w != last_lean and why:
+            tg(f"{'[replay] ' if replay else ''}DESK {at(d, mn + 5):%H:%M}: leaning {w} ({lean:+d}/4) - {why}"); last_lean = w
+        cands = []
+        for n, ch in chains.items():
+            if m not in sb.get(n, {}): continue
+            fs = {}
+            for side in (1, -1):
+                f = model_features(n, side, m, tape, ch, sb, hist)
+                if f is None: continue
+                fs[side] = f; sc = model_score(M, f)
+                if replay: log(f"MS {d} {m} {n} {side:+d} {sc:.4f} " + " ".join(f"{k}={f[k]:.3f}" for k in M["features"]))
+                if sc >= M["th"] and n not in done_names and mn in sb.get(n, {}): cands.append((sc, n, side, f))
+            for f in fs.values(): hist[n].append(f["l_buy"])  # history for 'vs its own day' (both sides)
+        for sc, n, side, f in sorted(cands, key=lambda z: -z[0]):
+            if len(trades) >= MAX_TRADES or n in done_names: break
+            price = sb[n][mn]["c"]; want = "call" if side > 0 else "put"; budget = ob.RISK * equity
+            if not replay and ob.daily_loss_hit(equity)[0]:
+                tg(f"Skipped {n}: daily loss limit reached"); break
+            con, why_c = astro_contract(n, d, want, price, budget, replay)
+            if not con:
+                tg(f"Skipped {n} {want.upper()}: no contract under $3 that fits the size"); done_names.add(n); continue
+            xp_n = date.fromisoformat(con["expiration_date"])
+            plan = (f"PLAY {n} {'CALL' if side > 0 else 'PUT'} {float(con['strike_price']):g} exp {xp_n:%m/%d}"
+                    f"{' (0DTE)' if xp_n == d else ''} ({con['symbol']}) - {why_c}\n"
+                    f"Stock {price:.2f} | Astro-likeness {sc:.2f} | {'call' if side > 0 else 'put'} buying ${f['_buy'] / 1e6:,.2f}M "
+                    f"in 15 min vs {'puts' if side > 0 else 'calls'} ${f['_oth'] / 1e6:,.2f}M"
+                    f"{' | broke the 15-min range' if f['or_break'] else ''}{' | SPY moving the same way' if f['spy_mom15'] > 0 else ''}\n"
+                    f"exits: option +{TP_PCT:.0%} (limit order) or -{SL_PCT:.0%}, else 15:45 | Desk {w} ({lean:+d})"
+                    + (f"\nFlow read is {LAG} min delayed (free data)" if LAG else ""))
+            entry = {"name": n, "side": side, "occ": con["symbol"], "stop": 0.0, "t2": 0.0, "m": mn, "plan": plan}
+            if replay:
+                tg("[replay] " + plan); trades.append(entry); done_names.add(n); continue
+            o, err = buy(entry["occ"], budget, 0.0, 0.0)
+            if not o:
+                tg(f"Skipped {n}: {err}\n{plan}"); continue
+            entry.update(qty=int(float(o["filled_qty"])), fill=float(o["filled_avg_price"]))
+            place_target(entry)
+            tg(f"ENTRY {entry['qty']}x @ ${entry['fill']:.2f}\n{plan}")
+            trades.append(entry); open_t.append(entry); done_names.add(n)
+        if not replay and open_t: manage(open_t, d, mn)
+        m += 5
+    if replay:
+        tot, res = 0.0, []
+        for t in trades:
+            r = replay_outcome(d, t, mode="option")
+            if not r: log(f"[replay] {t['name']}: no option bars to score"); continue
+            ret, why_x, tx, e, xp = r; usd = ob.RISK * 10000 * ret; tot += usd
+            res.append((d, t["name"], "CALL" if t["side"] > 0 else "PUT", f"{at(d, t['m'] + 5):%H:%M}", tx, why_x, e, xp, ret, ret))
+            tg(f"[replay] {t['name']} exit {tx} ({why_x}): option ${e:.2f} -> ${xp:.2f}, {ret:+.0%} after costs = {usd:+,.0f}")
+        tg(f"[replay {d}] {len(trades)} plays, total {tot:+,.0f}"); return res
+    tg(f"Flow bot scan done for today: {len(trades)} plays, {len(open_t)} still open (managed until 15:45)")
+    finish(open_t, d, len(trades))
+
+
 def finish(open_t, d, n_trades):
     had = bool(open_t)
     while open_t and now() < at(d, 945):
@@ -723,7 +914,7 @@ def main(phase, arg=None):
         for x in cal:
             if x.get("close", "16:00") != "16:00" and os.environ.get("REPLAY_EARLY") != "1":
                 log(f"{x['date']}: early close, skipped"); continue
-            allr += run(date.fromisoformat(x["date"]), replay=True) or []
+            allr += (run_model if SIGNAL_MODE == "model" else run)(date.fromisoformat(x["date"]), replay=True) or []
         if allr:
             log("REPLAY TABLE (day, name, side, entry, exit, why, option in, option out, return after costs, "
                 f"return with the {'VWAP' if EXIT_MODE == 'option' else 'option +100%/-50%'} exit):")
@@ -750,7 +941,7 @@ def main(phase, arg=None):
         if bar_start(now()) > SCAN_LAST + 5 + LAG:  # scanning is over: manage whatever is open, close at 15:45
             ot = open_entries(d); log(f"after the scan window: {len(ot)} open flow positions")
             finish(ot, d, len(today_entries(d))); return
-        run(d)
+        (run_model if SIGNAL_MODE == "model" else run)(d)
     elif phase == "status":
         ob.account(); log(f"today's plays: {today_entries(d)}; open: {open_entries(d)}")
 

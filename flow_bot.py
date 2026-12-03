@@ -612,6 +612,7 @@ SIGNAL_MODE = os.environ.get("SIGNAL_MODE", "model")
 MODEL_NAMES = [x.strip() for x in os.environ.get("MODEL_NAMES", "").split(",") if x.strip()] or \
     list(dict.fromkeys(ALL + ["MSTR", "LITE", "DELL", "ORCL", "ANT"]))
 ISO = set("Sbd")
+PACE_N, PACE_MIN = int(os.environ.get("PACE_N", "2")), int(os.environ.get("PACE_MIN", "30"))
 
 
 def load_model():
@@ -753,8 +754,10 @@ def run_model(d, replay=False):
                 if replay: log(f"MS {d} {m} {n} {side:+d} {sc:.4f} " + " ".join(f"{k}={f[k]:.3f}" for k in M["features"]))
                 if sc >= M["th"] and n not in done_names and mn in sb.get(n, {}): cands.append((sc, n, side, f))
             for f in fs.values(): hist[n].append(f["l_buy"])  # history for 'vs its own day' (both sides)
+        recent = [t for t in trades if t["m"] > mn - PACE_MIN]
         for sc, n, side, f in sorted(cands, key=lambda z: -z[0]):
-            if len(trades) >= MAX_TRADES or n in done_names: break
+            if len(trades) >= MAX_TRADES or len(recent) >= PACE_N: break
+            if n in done_names: continue
             price = sb[n][mn]["c"]; want = "call" if side > 0 else "put"; budget = ob.RISK * equity
             if not replay and ob.daily_loss_hit(equity)[0]:
                 tg(f"Skipped {n}: daily loss limit reached"); break
@@ -771,14 +774,14 @@ def run_model(d, replay=False):
                     + (f"\nFlow read is {LAG} min delayed (free data)" if LAG else ""))
             entry = {"name": n, "side": side, "occ": con["symbol"], "stop": 0.0, "t2": 0.0, "m": mn, "plan": plan}
             if replay:
-                tg("[replay] " + plan); trades.append(entry); done_names.add(n); continue
+                tg("[replay] " + plan); trades.append(entry); done_names.add(n); recent.append(entry); continue
             o, err = buy(entry["occ"], budget, 0.0, 0.0)
             if not o:
                 tg(f"Skipped {n}: {err}\n{plan}"); continue
             entry.update(qty=int(float(o["filled_qty"])), fill=float(o["filled_avg_price"]))
             place_target(entry)
             tg(f"ENTRY {entry['qty']}x @ ${entry['fill']:.2f}\n{plan}")
-            trades.append(entry); open_t.append(entry); done_names.add(n)
+            trades.append(entry); open_t.append(entry); done_names.add(n); recent.append(entry)
         if not replay and open_t: manage(open_t, d, mn)
         m += 5
     if replay:

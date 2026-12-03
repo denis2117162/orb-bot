@@ -475,7 +475,7 @@ def run(d, replay=False):
         cands = []
         for n in ALL:
             mk_sym = ("QQQ" if n == "SPY" else "SPY") if is_index(n) else "SPY"  # the "market" check
-            if (n in done_names or len(trades) >= MAX_TRADES or m not in sb.get(n, {}) or mn not in sb.get(n, {})
+            if ((not replay and (n in done_names or len(trades) >= MAX_TRADES)) or m not in sb.get(n, {}) or mn not in sb.get(n, {})
                     or mn not in sb.get("SPY", {}) or mn not in sb.get(mk_sym, {}) or m not in base.get(n, {})): continue
             if replay:
                 if n not in day_data(d)[1]: continue
@@ -489,6 +489,10 @@ def run(d, replay=False):
             cs = cs_cache[n]
             net, cb, pb, _ = net_flow(fbars, cs, sb[n][m]["c"], m, near(n)); b0 = base[n][m]
             if b0 <= 0: continue
+            if replay:  # every name and bar, for comparing with other signal sources (e.g. Astro's posts)
+                s_, mk_ = sb[n][mn], sb[mk_sym][mn]
+                log(f"SIG {d} {m} {mn} {n} {net / b0:+.2f} {cb:.0f} {pb:.0f} {1 if s_['c'] > s_['vwap'] else -1:+d} "
+                    f"{1 if mk_['c'] > mk_['vwap'] else -1:+d} {(s_['ret0'] if is_index(n) else s_['ret0'] - sb['SPY'][mn]['ret0']):+.5f} {lean:+d}")
             side = 1 if (net >= K_FLOW * b0 and cb >= 2 * pb) else -1 if (net <= -K_FLOW * b0 and pb >= 2 * cb) else 0
             if not side: continue
             s, mk = sb[n][mn], sb[mk_sym][mn]
@@ -496,7 +500,7 @@ def run(d, replay=False):
             ok = ((s["c"] > s["vwap"]) == (side == 1) and (mk["c"] > mk["vwap"]) == (side == 1)
                   and side * rs > 0 and side * lean >= (2 if DESK_WITH else 0))
             log(f"flow bar {at(d, m):%H:%M} (seen {at(d, mn + 5):%H:%M}) {n} surge {'CALL' if side > 0 else 'PUT'} {abs(net) / b0:.1f}x normal -> gate {'PASS' if ok else 'fail'}")
-            if ok: cands.append((abs(net) / b0, n, side, net, cb, pb, mk_sym, rs))
+            if ok and n not in done_names and len(trades) < MAX_TRADES: cands.append((abs(net) / b0, n, side, net, cb, pb, mk_sym, rs))
         for strength, n, side, net, cb, pb, mk_sym, rs in sorted(cands, reverse=True):
             if len(trades) >= MAX_TRADES: break
             s = sb[n][mn]; price = s["c"]; xp_n = expiry(n, d, exp)
@@ -681,7 +685,8 @@ def main(phase, arg=None):
         a, b = (arg.split(":") + [arg])[:2]  # one day, or a range "YYYY-MM-DD:YYYY-MM-DD"
         cal = get(TRADE, "/v2/calendar", start=a, end=b); allr = []
         for x in cal:
-            if x.get("close", "16:00") != "16:00": log(f"{x['date']}: early close, skipped"); continue
+            if x.get("close", "16:00") != "16:00" and os.environ.get("REPLAY_EARLY") != "1":
+                log(f"{x['date']}: early close, skipped"); continue
             allr += run(date.fromisoformat(x["date"]), replay=True) or []
         if allr:
             log("REPLAY TABLE (day, name, side, entry, exit, why, option in, option out, return after costs, "

@@ -27,6 +27,12 @@ on:
       day:
         description: "YYYY-MM-DD or YYYY-MM-DD:YYYY-MM-DD for replay"
         default: ""
+      lag:
+        description: "replay only: minutes the flow is seen late (default 16; 0 = real-time data)"
+        default: ""
+      early:
+        description: "replay only: 1 = include early-close days"
+        default: ""
 
 permissions:
   contents: read
@@ -64,7 +70,8 @@ jobs:
           VIRTUAL_SINCE: "2026-12-02"
           MIN_ONE_MULT: "1.5"
           MAX_TRADES: "6"   # Denis 2026-12-02: match Astro on paper
-          FLOW_LAG_MIN: "16"
+          FLOW_LAG_MIN: ${{ inputs.lag || '16' }}
+          REPLAY_EARLY: ${{ inputs.early }}
           DAILY_LOSS_LIMIT: "0.06"   # Denis 2026-12-02: $600 on the $10k paper account
           RUN_LIMIT_MIN: "340"
           EXIT_MODE: "option"

@@ -31,7 +31,7 @@ import orb_bot as ob
 ob.TAG = "flow"  # order tags and realized P&L belong to this bot
 ET, get, req, log, tg, now = ob.ET, ob.get, ob.req, ob.log, ob.tg, ob.now
 TRADE, DATA = ob.TRADE, ob.DATA
-NAMES = [x.strip() for x in os.environ.get("FLOW_NAMES", "NVDA,TSLA,AAPL,AMD,MU,META,AMZN,MSFT,GOOGL,AVGO,PLTR,NFLX").split(",") if x.strip()]
+NAMES = [x.strip() for x in os.environ.get("FLOW_NAMES", "NVDA,TSLA,AAPL,AMD,MU,META,AMZN,MSFT,GOOGL,AVGO,PLTR,NFLX,SNDK,INTC,MRVL,HOOD,RKLB,NBIS").split(",") if x.strip()]
 SECTORS = ["XLK", "XLF", "XLE", "XLV", "XLY", "XLP", "XLI", "XLB", "XLU", "XLRE", "XLC"]
 LAG = int(os.environ.get("FLOW_LAG_MIN", "16"))
 MAX_TRADES = int(os.environ.get("MAX_TRADES", "3"))
@@ -341,6 +341,17 @@ def stop_targets(levels, price, side):
 
 
 # ------------------------------------------------------------------ orders (paper)
+def flow_contracts(fbars, cs, want, m, price):
+    """Contracts of the trade's type ranked by big buying over the last 15 minutes (Astro posts the contract where the
+    flow printed); within 8% of the price."""
+    tot = {}
+    for c in cs:
+        if c["type"] != want or abs(float(c["strike_price"]) / price - 1) > 0.08: continue
+        v = sum((fbars.get((c["symbol"], mm)) or [0.0, 0.0])[0] for mm in (m - 10, m - 5, m))
+        if v > 0: tot[c["symbol"]] = (v, c)
+    return sorted(tot.values(), key=lambda z: -z[0])  # [(premium, contract), ...]
+
+
 def affordable(cs, want, price, budget):
     """At-the-money first; if one contract costs more than MIN_ONE_MULT x budget, try up to 2 strikes further out."""
     same = [c for c in cs if c["type"] == want]
@@ -496,12 +507,28 @@ def run(d, replay=False):
             cs_play = cs_cache[n]
             if abs(price / sb[n][min(sb[n])]["o"] - 1) > 0.03:  # big move since the open: list strikes around the price now
                 cs_play = contracts(n, xp_n, price * 0.97, price * 1.03, d) or cs_play
-            con = min((c for c in cs_play if c["type"] == want), key=lambda c: abs(float(c["strike_price"]) - price))
+            atm = min((c for c in cs_play if c["type"] == want), key=lambda c: abs(float(c["strike_price"]) - price))
+            fl = flow_contracts(fbars, cs_cache[n], want, m, price); con, why_c, budget = None, "", ob.RISK * equity
+            if not replay and ob.daily_loss_hit(equity)[0]:
+                tg(f"Skipped {n}: daily loss limit reached"); continue
+            if replay:
+                con = fl[0][1] if fl else atm
+                why_c = f"the contract with the most big buying (${fl[0][0] / 1000:,.0f}k in 15 min)" if fl else "at the money"
+            else:
+                for v, c in fl[:4]:
+                    bid, ask = ob.option_quote(c["symbol"])
+                    if 0 < ask * 100 <= ob.MIN_ONE_MULT * budget:
+                        con, why_c = c, f"the contract with the most big buying that fits the size (${v / 1000:,.0f}k in 15 min)"; break
+                if con is None:
+                    con, err = affordable(cs_play, want, price, budget)
+                    if not con:
+                        tg(f"Skipped {n} {'CALL' if side > 0 else 'PUT'}: too expensive at this size ({err})"); done_names.add(n); continue
+                    why_c = "at the money" if con["symbol"] == atm["symbol"] else "nearest affordable strike"
             ex_txt = (f"exits: option +{TP_PCT:.0%} (limit order) or -{SL_PCT:.0%}, else 15:45" if EXIT_MODE == "option" else
                       f"exit: 5-min close back {'below' if side > 0 else 'above'} VWAP {levels['VWAP']:.2f}, "
                       f"hard stop {stop:.2f} ({sname})")
             plan = (f"PLAY {n} {'CALL' if side > 0 else 'PUT'} {float(con['strike_price']):g} exp {xp_n:%m/%d}"
-                    f"{' (0DTE)' if xp_n == d else ''} ({con['symbol']})\n"
+                    f"{' (0DTE)' if xp_n == d else ''} ({con['symbol']}) - {why_c}\n"
                     f"Stock {price:.2f} | {'support' if side > 0 else 'resistance'} {stop:.2f} ({sname}) | "
                     f"{'resistance' if side > 0 else 'support'} ahead {tgts[0][0]:.2f} ({tgts[0][1]}), {tgts[1][0]:.2f} ({tgts[1][1]})\n"
                     f"{ex_txt}\n"
@@ -512,14 +539,6 @@ def run(d, replay=False):
             entry = {"name": n, "side": side, "occ": con["symbol"], "stop": stop, "t2": tgts[1][0], "m": mn, "plan": plan}
             if replay:
                 tg("[replay] " + plan); trades.append(entry); done_names.add(n); continue
-            if ob.daily_loss_hit(equity)[0]:
-                tg(f"Skipped {n}: daily loss limit reached"); continue
-            con2, err = affordable(cs_play, want, price, ob.RISK * equity)
-            if not con2:
-                tg(f"Skipped {n}: too expensive at this size ({err})\n{plan}"); done_names.add(n); continue
-            if con2["symbol"] != con["symbol"]:
-                plan += f"\nUsing {float(con2['strike_price']):g} strike instead (at-the-money too expensive at 3%)"
-                entry["occ"] = con2["symbol"]
             o, err = buy(entry["occ"], ob.RISK * equity, stop, tgts[1][0])
             if not o:
                 tg(f"Skipped {n}: {err}\n{plan}"); continue

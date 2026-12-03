@@ -65,7 +65,7 @@ jobs:
           MIN_ONE_MULT: "1.5"
           MAX_TRADES: "6"   # Denis 2026-12-02: match Astro on paper
           FLOW_LAG_MIN: "16"
-          DAILY_LOSS_LIMIT: "0.03"
+          DAILY_LOSS_LIMIT: "0.06"   # Denis 2026-12-02: $600 on the $10k paper account
           RUN_LIMIT_MIN: "340"
           EXIT_MODE: "option"
           TP_PCT: "1.0"

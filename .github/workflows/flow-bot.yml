@@ -74,6 +74,7 @@ jobs:
           REPLAY_EARLY: ${{ inputs.early }}
           DAILY_LOSS_LIMIT: "0.06"   # Denis 2026-12-02: $600 on the $10k paper account
           RUN_LIMIT_MIN: "340"
+          SIGNAL_MODE: ${{ inputs.phase == 'replay' && 'model' || 'a2' }}   # a2 until the Astro model passes its replay checks
           EXIT_MODE: "option"
           TP_PCT: "1.0"
           SL_PCT: "0.5"

@@ -46,6 +46,15 @@ EXIT_MODE = os.environ.get("EXIT_MODE", "option")
 # look); "flow": the contract with the most big buying in the last 15 min.
 CONTRACT_RULE = os.environ.get("CONTRACT_RULE", "astro")
 TP_PCT = float(os.environ.get("TP_PCT", "1.0")); SL_PCT = float(os.environ.get("SL_PCT", "0.5"))
+# Swing plays (Denis, 2026-12-03; test bot/research/swing_exit_test.py on 40 later-expiry plays, Astro's and the
+# bot's): a contract that expires after today is held overnight, up to SWING_DAYS trading days (never past expiry
+# day), sold at +SWING_TP or -SWING_SL; once it is up +SWING_LOCK_AT the stop moves up to +SWING_LOCK. Same-day
+# contracts (SPY/QQQ 0DTE, stocks on expiry day) keep TP_PCT/SL_PCT and the 15:45 close.
+SWING = os.environ.get("SWING", "1") == "1"
+SWING_TP, SWING_SL = float(os.environ.get("SWING_TP", "3.0")), float(os.environ.get("SWING_SL", "0.65"))
+SWING_LOCK_AT, SWING_LOCK = float(os.environ.get("SWING_LOCK_AT", "1.0")), float(os.environ.get("SWING_LOCK", "0.5"))
+SWING_DAYS = int(os.environ.get("SWING_DAYS", "2"))
+MAX_OPEN = int(os.environ.get("MAX_OPEN", "8"))  # all open flow positions, swings carried from earlier days included
 MULTI = set("fghijlmtu") | set("knopqrs"); CANCEL = set("ACEG")
 # A2 "Astro-aligned" rules (Denis, 2026-12-02; backtest BT-20261202-A2): SPY/QQQ same-day options added, flow >= 2x
 # normal, Desk must lean WITH the trade, scanning from the 9:30 bar.
@@ -398,7 +407,31 @@ def affordable(cs, want, price, budget):
         last = f"one contract ${ask * 100:,.0f} vs ${budget:,.0f} budget"
     return None, last
 
-def buy(occ, budget, stop, t2):
+def hold_until(d, exp):
+    """Last day to hold: today for same-day contracts; else SWING_DAYS trading days on, never past expiry day."""
+    if not SWING or exp <= d: return d
+    days = [date.fromisoformat(x["date"]) for x in get(TRADE, "/v2/calendar", start=d.isoformat(), end=exp.isoformat())]
+    days = [x for x in days if x >= d] or [d]
+    return days[min(SWING_DAYS, len(days) - 1)]
+
+
+def exits_for(t):
+    """Fill in a trade's exit rule from its hold date: tp, sl, swing."""
+    sw = t.get("until") is not None and t["until"] > t.get("day", t["until"])
+    t.update(swing=sw, tp=SWING_TP if sw else TP_PCT, sl=SWING_SL if sw else SL_PCT)
+    t.setdefault("locked", False)
+    return t
+
+
+def exit_text(t):
+    if t["swing"]:
+        return (f"swing (expires {OCC.match(t['occ']).group(2)[2:4]}/{OCC.match(t['occ']).group(2)[4:]}): sell at "
+                f"+{t['tp']:.0%} (limit order) or -{t['sl']:.0%}; once up +{SWING_LOCK_AT:.0%} the stop moves to "
+                f"+{SWING_LOCK:.0%}; else sell {t['until']:%a %m/%d} 15:45")
+    return f"option +{t['tp']:.0%} (limit order) or -{t['sl']:.0%}, else 15:45"
+
+
+def buy(occ, budget, stop, t2, until=None):
     bid, ask = ob.option_quote(occ)
     if ask <= 0: return None, "no quote"
     qty = math.floor(budget / (ask * 100)) or (1 if ask * 100 <= ob.MIN_ONE_MULT * budget else 0)
@@ -408,7 +441,8 @@ def buy(occ, budget, stop, t2):
         bid, ask = ob.option_quote(occ); lim = round(min(cap, ask + 0.02), 2)
         o = req("POST", TRADE + "/v2/orders", {"symbol": occ, "qty": str(qty), "side": "buy", "type": "limit",
                                                "limit_price": f"{lim:.2f}", "time_in_force": "day",
-                                               "client_order_id": f"flow-{occ}-s{stop:.2f}-t{t2:.2f}-{int(time.time())}"})
+                                               "client_order_id": f"flow-{occ}-s{stop:.2f}-t{t2:.2f}"
+                                                                  + (f"-u{until:%y%m%d}" if until else "") + f"-{int(time.time())}"})
         o = ob.wait_fill(o["id"], 15)
         if o["status"] == "filled": return o, ""
         try: req("DELETE", TRADE + f"/v2/orders/{o['id']}")
@@ -424,10 +458,10 @@ def sell(occ, qty, why):
     return ob.wait_fill(o["id"], 60)
 
 
-def today_entries(d):
-    """Today's filled flow-bot buys: [{name, side, occ, stop, t2, qty, fill, m}] (lets any run pick up the day)."""
+def entries_since(t0):
+    """Filled flow-bot buys since t0: [{name, side, occ, stop, t2, qty, fill, m, day, until, tp, sl, swing}]."""
     out = []
-    for o in get(TRADE, "/v2/orders", status="all", after=at(d, 540).isoformat(), limit=500, direction="asc"):
+    for o in get(TRADE, "/v2/orders", status="all", after=t0.isoformat(), limit=500, direction="asc"):
         cid = o.get("client_order_id") or ""
         if not cid.startswith("flow-") or cid.startswith("flow-x-") or o["side"] != "buy" or not float(o.get("filled_qty") or 0):
             continue
@@ -437,14 +471,45 @@ def today_entries(d):
         except StopIteration:
             continue
         ft = ts(o.get("filled_at") or o.get("updated_at") or o["submitted_at"])
-        out.append({"name": mt.group(1), "side": 1 if mt.group(3) == "C" else -1, "occ": o["symbol"], "stop": stop,
-                    "t2": t2, "qty": int(float(o["filled_qty"])), "fill": float(o["filled_avg_price"]), "m": bar_start(ft)})
+        u = next((x[1:] for x in parts if x.startswith("u") and len(x) == 7 and x[1:].isdigit()), None)
+        until = datetime.strptime(u, "%y%m%d").date() if u else ft.date()
+        out.append(exits_for({"name": mt.group(1), "side": 1 if mt.group(3) == "C" else -1, "occ": o["symbol"], "stop": stop,
+                              "t2": t2, "qty": int(float(o["filled_qty"])), "fill": float(o["filled_avg_price"]),
+                              "m": bar_start(ft), "day": ft.date(), "until": until}))
     return out
 
 
+def today_entries(d):
+    """Today's filled flow-bot buys (lets any run pick up the day)."""
+    return [e for e in entries_since(at(d, 540)) if e["day"] == d]
+
+
 def open_entries(d):
+    """Every flow position still held: today's and swings carried from earlier days. need_target: no resting sell."""
     held = {p["symbol"]: int(float(p["qty"])) for p in ob.option_positions()}
-    return [dict(e, qty=held[e["occ"]]) for e in today_entries(d) if held.get(e["occ"], 0) > 0]
+    if not held: return []
+    latest = {}
+    for e in entries_since(at(d - timedelta(days=14), 540)):
+        if held.get(e["occ"], 0) > 0: latest[e["occ"]] = e
+    out = []
+    for occ, e in latest.items():
+        sells = [o for o in get(TRADE, "/v2/orders", status="open", symbols=occ, limit=50) if o["side"] == "sell"]
+        e = dict(e, qty=held[occ], need_target=not sells)
+        if e["day"] < d and e["swing"]: e["locked"] = swing_locked(e, d)
+        out.append(e)
+    return out
+
+
+def swing_locked(t, d):
+    """Has a carried swing already been up +SWING_LOCK_AT since entry? (then its stop sits at +SWING_LOCK)"""
+    try:
+        js = get(DATA, "/v1beta1/options/bars", symbols=t["occ"], timeframe="5Min",
+                 start=at(t["day"], t["m"]).isoformat(), end=min(now(), at(d, 960)).isoformat(), limit=10000)
+        hi = max((x["h"] for x in (js.get("bars") or {}).get(t["occ"], [])
+                  if 570 <= bar_start(ts(x["t"])) < 960), default=0)  # regular hours only
+        return hi >= t["fill"] * (1 + SWING_LOCK_AT)
+    except Exception as e:
+        log(f"lock check {t['occ']}: {e}"); return False
 
 
 def hand_off():
@@ -715,11 +780,22 @@ def run_model(d, replay=False):
     if not replay:
         tg(f"Flow bot on (paper, Astro model): watching {', '.join(names)}. Plays when the option tape looks like Astro's "
            f"posts (score >= {M['th']:.2f}); max {MAX_TRADES} plays, {ob.RISK:.0%} of ${equity:,.0f} each. "
-           f"Free data: flow read {LAG} min late, first read about {at(d, SCAN_FIRST + 5 + LAG):%H:%M} ET.")
+           f"Free data: flow read {LAG} min late, first read about {at(d, SCAN_FIRST + 5 + LAG):%H:%M} ET."
+           + (f" Same-day contracts: +{TP_PCT:.0%} / -{SL_PCT:.0%}, out by 15:45. Later expiries are swings: +{SWING_TP:.0%} / "
+              f"-{SWING_SL:.0%}, stop up to +{SWING_LOCK:.0%} once up +{SWING_LOCK_AT:.0%}, held up to {SWING_DAYS} days; "
+              f"max {MAX_OPEN} open at once." if SWING else ""))
     tape, chains, hist = Tape(), {}, {}
     trades, open_t, done_names, last_lean = [], [], set(), None
     if not replay:
-        trades = today_entries(d); open_t = open_entries(d); done_names = {t["name"] for t in trades}
+        trades = today_entries(d); open_t = open_entries(d)
+        done_names = {t["name"] for t in trades} | {t["name"] for t in open_t}
+        carried = [t for t in open_t if t["day"] < d]
+        if carried:
+            tg("Swing plays carried from earlier days: " + "; ".join(
+                f"{t['name']} {OCC.match(t['occ']).group(3)} {t['occ']} paid ${t['fill']:.2f}, sell by {t['until']:%a %m/%d}"
+                + (" (past its hold date: selling at 9:35)" if t["until"] < d else
+                   f" (+{t['tp']:.0%} limit placed at 9:35, stop {'+' + format(SWING_LOCK, '.0%') if t['locked'] else '-' + format(t['sl'], '.0%')})")
+                for t in carried))
     m = SCAN_FIRST
     while m <= SCAN_LAST:
         if not replay:
@@ -757,6 +833,8 @@ def run_model(d, replay=False):
         recent = [t for t in trades if t["m"] > mn - PACE_MIN]
         for sc, n, side, f in sorted(cands, key=lambda z: -z[0]):
             if len(trades) >= MAX_TRADES or len(recent) >= PACE_N: break
+            if not replay and len(open_t) >= MAX_OPEN:
+                log(f"{len(open_t)} positions open (max {MAX_OPEN}): no new plays this bar"); break
             if n in done_names: continue
             price = sb[n][mn]["c"]; want = "call" if side > 0 else "put"; budget = ob.RISK * equity
             if not replay and ob.daily_loss_hit(equity)[0]:
@@ -765,17 +843,19 @@ def run_model(d, replay=False):
             if not con:
                 tg(f"Skipped {n} {want.upper()}: no contract under $3 that fits the size"); done_names.add(n); continue
             xp_n = date.fromisoformat(con["expiration_date"])
+            entry = exits_for({"name": n, "side": side, "occ": con["symbol"], "stop": 0.0, "t2": 0.0, "m": mn, "day": d,
+                               "until": hold_until(d, xp_n)})
             plan = (f"PLAY {n} {'CALL' if side > 0 else 'PUT'} {float(con['strike_price']):g} exp {xp_n:%m/%d}"
                     f"{' (0DTE)' if xp_n == d else ''} ({con['symbol']}) - {why_c}\n"
                     f"Stock {price:.2f} | Astro-likeness {sc:.2f} | {'call' if side > 0 else 'put'} buying ${f['_buy'] / 1e6:,.2f}M "
                     f"in 15 min vs {'puts' if side > 0 else 'calls'} ${f['_oth'] / 1e6:,.2f}M"
                     f"{' | broke the 15-min range' if f['or_break'] else ''}{' | SPY moving the same way' if f['spy_mom15'] > 0 else ''}\n"
-                    f"exits: option +{TP_PCT:.0%} (limit order) or -{SL_PCT:.0%}, else 15:45 | Desk {w} ({lean:+d})"
+                    f"exits: {exit_text(entry)} | Desk {w} ({lean:+d})"
                     + (f"\nFlow read is {LAG} min delayed (free data)" if LAG else ""))
-            entry = {"name": n, "side": side, "occ": con["symbol"], "stop": 0.0, "t2": 0.0, "m": mn, "plan": plan}
+            entry["plan"] = plan
             if replay:
                 tg("[replay] " + plan); trades.append(entry); done_names.add(n); recent.append(entry); continue
-            o, err = buy(entry["occ"], budget, 0.0, 0.0)
+            o, err = buy(entry["occ"], budget, 0.0, 0.0, entry["until"] if entry["swing"] else None)
             if not o:
                 tg(f"Skipped {n}: {err}\n{plan}"); continue
             entry.update(qty=int(float(o["filled_qty"])), fill=float(o["filled_avg_price"]))
@@ -787,7 +867,7 @@ def run_model(d, replay=False):
     if replay:
         tot, res = 0.0, []
         for t in trades:
-            r = replay_outcome(d, t, mode="option")
+            r = replay_swing(d, t) if t.get("swing") else replay_outcome(d, t, mode="option")
             if not r: log(f"[replay] {t['name']}: no option bars to score"); continue
             ret, why_x, tx, e, xp = r; usd = ob.RISK * 10000 * ret; tot += usd
             res.append((d, t["name"], "CALL" if t["side"] > 0 else "PUT", f"{at(d, t['m'] + 5):%H:%M}", tx, why_x, e, xp, ret, ret))
@@ -803,9 +883,15 @@ def finish(open_t, d, n_trades):
         if out_of_time():
             log("run time limit: handing off open positions to the next run"); hand_off(); return
         manage(open_t, d, bar_start(now()) - 5); time.sleep(30)
-    for t in list(open_t): exit_trade(t, open_t, "15:45 close")
+    for t in list(open_t):
+        if not t.get("until") or t["until"] <= d: exit_trade(t, open_t, "15:45 close")
     if had and not open_t:
         tg(f"Flow bot: all positions closed ({n_trades} plays today). Virtual account ${ob.sizing_equity(0):,.2f}")
+    elif had:
+        tg(f"Flow bot: day plays closed ({n_trades} plays today). Holding {len(open_t)} swing play(s) overnight: "
+           + "; ".join(f"{t['name']} {OCC.match(t['occ']).group(3)} (paid ${t['fill']:.2f}, sell by {t['until']:%a %m/%d}"
+                       f"{', stop at +' + format(SWING_LOCK, '.0%') if t.get('locked') else ''})" for t in open_t)
+           + f". Virtual account ${ob.sizing_equity(0):,.2f}")
 
 
 def replay_outcome(d, t, levels=True, target=EXIT_AT_TARGET, mode=None):
@@ -842,6 +928,36 @@ def replay_outcome(d, t, levels=True, target=EXIT_AT_TARGET, mode=None):
     return (max(0.0, xp - hs(xp)) - (e + hs(e))) / (e + hs(e)), why, f"{xm // 60}:{xm % 60:02d}", e, xp
 
 
+def replay_swing(d, t):
+    """A swing play on past days: 5-min option bars from entry to its hold date, the live swing rules (targets and
+    stops watched from 9:35 on later days, so an overnight gap fills at that bar's open), else the 15:45 bar."""
+    out, tok = [], None
+    while True:
+        p = dict(symbols=t["occ"], timeframe="5Min", start=at(d, 570).isoformat(), end=at(t["until"], 960).isoformat(), limit=10000)
+        if tok: p["page_token"] = tok
+        js = get(DATA, "/v1beta1/options/bars", **p); out += (js.get("bars") or {}).get(t["occ"], []); tok = js.get("next_page_token")
+        if not tok: break
+    bars = [(ts(x["t"]), x) for x in out]
+    bars = [(u, x) for u, x in bars if 570 <= bar_start(u) < 960 and (u.date() > d or bar_start(u) >= t["m"] + 5)
+            and (u.date() == d or bar_start(u) >= 575)]
+    if not bars: return None
+    e = bars[0][1]["o"]; tp, sl = t["tp"], t["sl"]; locked, xp, why, xt = False, None, None, None
+    for i, (u, x) in enumerate(bars):
+        if u.date() == t["until"] and bar_start(u) > 940: break
+        floor = e * (1 + SWING_LOCK) if locked else e * (1 - sl)
+        if x["l"] <= floor:
+            xp, why, xt = (min(x["o"], floor) if i else floor), (f"locked-in +{SWING_LOCK:.0%}" if locked else f"stop -{sl:.0%}"), u; break
+        if x["h"] >= e * (1 + tp):
+            xp, why, xt = (max(x["o"], e * (1 + tp)) if i else e * (1 + tp)), f"target +{tp:.0%}", u; break
+        if x["h"] >= e * (1 + SWING_LOCK_AT): locked = True
+        xt = u
+    if xp is None:
+        last = [(u, x) for u, x in bars if u <= xt]; xt, xp = last[-1][0], last[-1][1]["c"]
+        why = f"held to {t['until']:%m/%d} 15:45" if xt.date() == t["until"] else f"still open after {xt:%m/%d} (last price)"
+    hs = lambda q: max(0.02, 0.03 * q)
+    return (max(0.0, xp - hs(xp)) - (e + hs(e))) / (e + hs(e)), why, f"{xt:%m/%d %H:%M}", e, xp
+
+
 def wait(t_until, open_t, d):
     while now() < t_until:
         if open_t and EXIT_MODE == "option": manage(open_t, d, bar_start(now()) - 5)
@@ -849,13 +965,15 @@ def wait(t_until, open_t, d):
 
 
 def place_target(t):
-    lim = round(t["fill"] * (1 + TP_PCT), 2)
-    try:
+    tp = t.get("tp", TP_PCT); lim = round(t["fill"] * (1 + tp), 2)
+    try:  # option orders are day orders: a swing's target is placed again each morning
         req("POST", TRADE + "/v2/orders", {"symbol": t["occ"], "qty": str(t["qty"]), "side": "sell", "type": "limit",
                                            "limit_price": f"{lim:.2f}", "time_in_force": "day",
                                            "client_order_id": f"flow-x-target-{int(time.time())}"})
+        t["need_target"] = False
     except Exception as e:
-        tg(f"Could not place the +{TP_PCT:.0%} sell order for {t['name']}: {e} (will sell at the target on the next check)")
+        t["need_target"] = False
+        tg(f"Could not place the +{tp:.0%} sell order for {t['name']}: {e} (will sell at the target on the next check)")
 
 
 def cancel_open_sells(occ):
@@ -868,17 +986,28 @@ def cancel_open_sells(occ):
 
 def manage(open_t, d, m):
     if EXIT_MODE == "option":
+        if not at(d, 575) <= now() < at(d, 960): return  # from 9:35 (opening quotes are wide) to the close
         held = {p["symbol"]: int(float(p["qty"])) for p in ob.option_positions()}
         for t in list(open_t):
+            tp, sl = t.get("tp", TP_PCT), t.get("sl", SL_PCT)
             if held.get(t["occ"], 0) == 0:  # the +TP limit order filled
                 sold = [o for o in get(TRADE, "/v2/orders", status="closed", symbols=t["occ"], limit=20)
                         if o["side"] == "sell" and float(o.get("filled_qty") or 0) > 0]
-                px = float(sold[0]["filled_avg_price"]) if sold else t["fill"] * (1 + TP_PCT)
-                tg(f"EXIT {t['name']} (target +{TP_PCT:.0%}) @ ${px:.2f}: {(px - t['fill']) * t['qty'] * 100:+,.0f} "
+                px = float(sold[0]["filled_avg_price"]) if sold else t["fill"] * (1 + tp)
+                tg(f"EXIT {t['name']} (target +{tp:.0%}) @ ${px:.2f}: {(px - t['fill']) * t['qty'] * 100:+,.0f} "
                    f"({px / t['fill'] - 1:+.0%})"); open_t.remove(t); continue
+            if t.get("until") and t["until"] < d:
+                exit_trade(t, open_t, "past its hold date"); continue
+            if t.get("need_target"): place_target(t)
             bid, ask = ob.option_quote(t["occ"]); mid = (bid + ask) / 2 if bid > 0 and ask > 0 else bid
-            if mid > 0 and mid <= t["fill"] * (1 - SL_PCT): exit_trade(t, open_t, f"stop -{SL_PCT:.0%}")
-            elif mid >= t["fill"] * (1 + TP_PCT) * 1.02: exit_trade(t, open_t, f"target +{TP_PCT:.0%}")  # limit missing
+            if t.get("swing") and not t.get("locked") and mid >= t["fill"] * (1 + SWING_LOCK_AT):
+                t["locked"] = True
+                tg(f"{t['name']} swing is up {mid / t['fill'] - 1:+.0%}: stop moved up to +{SWING_LOCK:.0%} "
+                   f"(${t['fill'] * (1 + SWING_LOCK):.2f})")
+            floor = t["fill"] * (1 + SWING_LOCK) if t.get("locked") else t["fill"] * (1 - sl)
+            if mid > 0 and mid <= floor:
+                exit_trade(t, open_t, f"locked-in +{SWING_LOCK:.0%}" if t.get("locked") else f"stop -{sl:.0%}")
+            elif mid >= t["fill"] * (1 + tp) * 1.02: exit_trade(t, open_t, f"target +{tp:.0%}")  # limit missing
         return
     px = ob.last_price([t["name"] for t in open_t])
     sb = stock_bars(list({t["name"] for t in open_t}), d, "iex", end=at(d, m + 5))

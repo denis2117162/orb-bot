@@ -78,6 +78,13 @@ jobs:
           EXIT_MODE: "option"
           TP_PCT: "1.0"
           SL_PCT: "0.5"
+          SWING: "1"
+          SWING_TP: "3.0"
+          SWING_SL: "0.65"
+          SWING_LOCK_AT: "1.0"
+          SWING_LOCK: "0.5"
+          SWING_DAYS: "2"
+          MAX_OPEN: "8"
         run: python flow_bot.py "${{ inputs.phase || (github.event.schedule == '20 21 * * 1-5' && 'record') || 'auto' }}" "${{ inputs.day }}"
       - name: Save flow history
         if: always() && hashFiles('flowbase.json') != ''

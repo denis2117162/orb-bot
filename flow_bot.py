@@ -42,6 +42,9 @@ EXIT_AT_TARGET = os.environ.get("EXIT_AT_TARGET", "0") == "1"
 # EXIT_MODE "option" (Denis, 2026-12-02): sell at +TP_PCT on the option (resting limit order placed at entry) or at
 # -SL_PCT (checked every 30 s on the option's quote), else at 15:45. "vwap": 5-min close back across VWAP + level stop.
 EXIT_MODE = os.environ.get("EXIT_MODE", "option")
+# CONTRACT_RULE "astro" (default): nearest expiry, first out-of-the-money strike under $3 (how Astro's posted contracts
+# look); "flow": the contract with the most big buying in the last 15 min.
+CONTRACT_RULE = os.environ.get("CONTRACT_RULE", "astro")
 TP_PCT = float(os.environ.get("TP_PCT", "1.0")); SL_PCT = float(os.environ.get("SL_PCT", "0.5"))
 MULTI = set("fghijlmtu") | set("knopqrs"); CANCEL = set("ACEG")
 # A2 "Astro-aligned" rules (Denis, 2026-12-02; backtest BT-20261202-A2): SPY/QQQ same-day options added, flow >= 2x
@@ -352,6 +355,34 @@ def flow_contracts(fbars, cs, want, m, price):
     return sorted(tot.values(), key=lambda z: -z[0])  # [(premium, contract), ...]
 
 
+def astro_contract(n, d, want, price, budget, replay=False):
+    """Contract the way Astro's posted plays look (24 of their plays, Nov 25 - Dec 2): the nearest expiry (same day
+    when one is listed), the first out-of-the-money strike whose price is <= $3 and fits the size (one contract
+    <= MIN_ONE_MULT x budget). Live prices from quotes; replays take the first out-of-the-money strike."""
+    out = {}
+    for status in (("active",) if not replay else ("inactive", "active")):
+        tok = None
+        while True:
+            p = dict(underlying_symbols=n, expiration_date_gte=d.isoformat(), expiration_date_lte=(d + timedelta(days=7)).isoformat(),
+                     strike_price_gte=f"{price * 0.9:.2f}", strike_price_lte=f"{price * 1.1:.2f}", type=want, limit=1000, status=status)
+            if tok: p["page_token"] = tok
+            js = get(TRADE, "/v2/options/contracts", **p)
+            for c in js.get("option_contracts") or []: out[c["symbol"]] = c
+            tok = js.get("next_page_token")
+            if not tok: break
+    if not out: return None, ""
+    for exp in sorted({c["expiration_date"] for c in out.values()})[:2]:
+        otm = sorted((c for c in out.values() if c["expiration_date"] == exp and
+                      (float(c["strike_price"]) >= price if want == "call" else float(c["strike_price"]) <= price)),
+                     key=lambda c: abs(float(c["strike_price"]) - price))
+        if replay and otm: return otm[0], f"nearest expiry, first out-of-the-money strike"
+        for c in otm[:8]:
+            bid, ask = ob.option_quote(c["symbol"])
+            if 0 < ask <= 3.0 and ask * 100 <= ob.MIN_ONE_MULT * budget:
+                return c, f"nearest expiry, first out-of-the-money strike under $3 (${ask:.2f})"
+    return None, ""
+
+
 def affordable(cs, want, price, budget):
     """At-the-money first; if one contract costs more than MIN_ONE_MULT x budget, try up to 2 strikes further out."""
     same = [c for c in cs if c["type"] == want]
@@ -515,7 +546,12 @@ def run(d, replay=False):
             fl = flow_contracts(fbars, cs_cache[n], want, m, price); con, why_c, budget = None, "", ob.RISK * equity
             if not replay and ob.daily_loss_hit(equity)[0]:
                 tg(f"Skipped {n}: daily loss limit reached"); continue
-            if replay:
+            if CONTRACT_RULE == "astro":
+                con, why_c = astro_contract(n, d, want, price, budget, replay)
+                if con: xp_n = date.fromisoformat(con["expiration_date"])
+            if con is not None:
+                pass
+            elif replay:
                 con = fl[0][1] if fl else atm
                 why_c = f"the contract with the most big buying (${fl[0][0] / 1000:,.0f}k in 15 min)" if fl else "at the money"
             else:

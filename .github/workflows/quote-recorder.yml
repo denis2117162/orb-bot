@@ -18,7 +18,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: quotes-${{ inputs.span || github.event.schedule }}
+  group: quotes-${{ inputs.span || (github.event.schedule == '7 12 * * 1-5' && '09:29-12:45') || '12:45-16:01' }}  # a late cron waits, then exits
   cancel-in-progress: false
 jobs:
   record:

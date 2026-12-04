@@ -1,0 +1,59 @@
+name: Quote recorder (free live option quotes)
+
+# Saves the free 'indicative' bid/ask for the contracts the flow bot reads, once a minute, so trades can later be
+# split into buying (at the ask) and selling (at the bid). Alpaca keeps no history of option quotes, so this is
+# the only way to get them on the free plan. Two segments keep each job under GitHub's 6-hour limit; crons start
+# early because GitHub's schedule can run hours late. Times are UTC for Eastern STANDARD time (shift 2027-03-14).
+# The repo is public, so the file is encrypted (AES-256, key derived from the Alpaca secret) before it is uploaded
+# as a 90-day artifact; it is decrypted only in the private research repo.
+on:
+  schedule:
+    - cron: "7 12 * * 1-5"   # 7:07 ET -> waits, records 9:29-12:45
+    - cron: "7 15 * * 1-5"   # 10:07 ET -> waits, records 12:45-16:01
+  workflow_dispatch:
+    inputs:
+      span:
+        description: "HH:MM-HH:MM ET"
+        default: "09:29-12:45"
+permissions:
+  contents: read
+concurrency:
+  group: quotes-${{ inputs.span || github.event.schedule }}
+  cancel-in-progress: false
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Record
+        env:
+          ALPACA_KEY_ID: ${{ secrets.ALPACA_KEY_ID }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          MODE: PAPER
+          TELEGRAM_BOT_TOKEN: ""
+          REC_OUT: quotes.csv.gz
+        run: |
+          span="${{ inputs.span || (github.event.schedule == '7 12 * * 1-5' && '09:29-12:45') || '12:45-16:01' }}"
+          echo "SPAN=$span" >> "$GITHUB_ENV"
+          python quote_recorder.py "$span"
+      - name: Encrypt
+        if: always()
+        env:
+          QKEY: ${{ secrets.ALPACA_SECRET_KEY }}
+        run: |
+          if [ -f quotes.csv.gz ]; then
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:QKEY -in quotes.csv.gz -out quotes.enc
+            rm quotes.csv.gz; ls -l quotes.enc
+            echo "ART=quotes-$(TZ=America/New_York date +%F)-${SPAN%%-*}" | tr -d ':' >> "$GITHUB_ENV"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always() && env.ART != ''
+        with:
+          name: ${{ env.ART }}
+          path: quotes.enc
+          retention-days: 90
+          if-no-files-found: ignore

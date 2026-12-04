@@ -42,7 +42,7 @@ EXIT_AT_TARGET = os.environ.get("EXIT_AT_TARGET", "0") == "1"
 # EXIT_MODE "option" (Denis, 2026-12-02): sell at +TP_PCT on the option (resting limit order placed at entry) or at
 # -SL_PCT (checked every 30 s on the option's quote), else at 15:45. "vwap": 5-min close back across VWAP + level stop.
 EXIT_MODE = os.environ.get("EXIT_MODE", "option")
-# CONTRACT_RULE "astro" (default): nearest expiry, first out-of-the-money strike under $3 (how Astro's posted contracts
+# CONTRACT_RULE "astro" (default): nearest expiry, first out-of-the-money strike under MAX_PREMIUM (how Astro's posted contracts
 # look); "flow": the contract with the most big buying in the last 15 min.
 CONTRACT_RULE = os.environ.get("CONTRACT_RULE", "astro")
 TP_PCT = float(os.environ.get("TP_PCT", "1.0")); SL_PCT = float(os.environ.get("SL_PCT", "0.5"))
@@ -54,6 +54,10 @@ SWING = os.environ.get("SWING", "1") == "1"
 SWING_TP, SWING_SL = float(os.environ.get("SWING_TP", "3.0")), float(os.environ.get("SWING_SL", "0.65"))
 SWING_LOCK_AT, SWING_LOCK = float(os.environ.get("SWING_LOCK_AT", "1.0")), float(os.environ.get("SWING_LOCK", "0.5"))
 SWING_DAYS = int(os.environ.get("SWING_DAYS", "2"))
+# Contract price cap (Denis, 2026-12-04): $5, was $3. Astro's 118 posted entries: median $2.37, 31% above $3 (mostly
+# QQQ/SPY/MU), 6% above $5; under a $3 cap the bot stepped further out of the money than Astro. One contract must still
+# fit MIN_ONE_MULT x the per-play budget (1.5 x $300 = $450 at a $10k account).
+MAX_PREMIUM = float(os.environ.get("MAX_PREMIUM", "5.0"))
 # High conviction (Denis, 2026-12-03: "buy plays for next week if conviction is strong"): when the Astro-likeness score
 # clears the model's top-6-a-day bar (or CONVICTION_SCORE), buy next week's expiry instead of the nearest one, and
 # hold it as a swing for up to NEXT_WEEK_DAYS trading days.
@@ -374,7 +378,7 @@ def flow_contracts(fbars, cs, want, m, price):
 
 def astro_contract(n, d, want, price, budget, replay=False, week="this"):
     """Contract the way Astro's posted plays look (24 of their plays, Nov 25 - Dec 2): the nearest expiry (same day
-    when one is listed), the first out-of-the-money strike whose price is <= $3 and fits the size (one contract
+    when one is listed), the first out-of-the-money strike whose price is <= MAX_PREMIUM ($5) and fits the size (one contract
     <= MIN_ONE_MULT x budget). Live prices from quotes; replays take the first out-of-the-money strike."""
     out = {}
     lo, hi = (d, d + timedelta(days=7)) if week == "this" else (d + timedelta(days=7 - d.weekday()), d + timedelta(days=13 - d.weekday()))
@@ -398,8 +402,8 @@ def astro_contract(n, d, want, price, budget, replay=False, week="this"):
         if replay and otm: return otm[0], f"{label}, first out-of-the-money strike"
         for c in otm[:8]:
             bid, ask = ob.option_quote(c["symbol"])
-            if 0 < ask <= 3.0 and ask * 100 <= ob.MIN_ONE_MULT * budget:
-                return c, f"{label}, first out-of-the-money strike under $3 (${ask:.2f})"
+            if 0 < ask <= MAX_PREMIUM and ask * 100 <= ob.MIN_ONE_MULT * budget:
+                return c, f"{label}, first out-of-the-money strike under ${MAX_PREMIUM:g} (${ask:.2f})"
     return None, ""
 
 
@@ -872,7 +876,7 @@ def run_model(d, replay=False):
             if con: why_c += f" - high conviction ({sc:.3f} >= {M['conv']:.3f})"
             else: conv = False; con, why_c = astro_contract(n, d, want, price, budget, replay)
             if not con:
-                tg(f"Skipped {n} {want.upper()}: no contract under $3 that fits the size"); skipped.add((n, side)); continue
+                tg(f"Skipped {n} {want.upper()}: no contract under ${MAX_PREMIUM:g} that fits the size"); skipped.add((n, side)); continue
             if flip: why_c += f" - FLIP: the earlier {n} {'PUT' if side > 0 else 'CALL'} is closed"
             xp_n = date.fromisoformat(con["expiration_date"])
             entry = exits_for({"name": n, "side": side, "occ": con["symbol"], "stop": 0.0, "t2": 0.0, "m": mn, "day": d,

@@ -87,6 +87,7 @@ jobs:
           MAX_OPEN: "8"
           NEXT_WEEK: "1"
           NEXT_WEEK_DAYS: "3"
+          FLIP: "1"
         run: python flow_bot.py "${{ inputs.phase || (github.event.schedule == '20 21 * * 1-5' && 'record') || 'auto' }}" "${{ inputs.day }}"
       - name: Save flow history
         if: always() && hashFiles('flowbase.json') != ''

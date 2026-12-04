@@ -59,6 +59,9 @@ SWING_DAYS = int(os.environ.get("SWING_DAYS", "2"))
 # hold it as a swing for up to NEXT_WEEK_DAYS trading days.
 NEXT_WEEK = os.environ.get("NEXT_WEEK", "1") == "1"
 NEXT_WEEK_DAYS = int(os.environ.get("NEXT_WEEK_DAYS", "3"))
+# Flip (Denis, 2026-12-04): a name already played today can be played once more, the other direction, once its
+# first play has closed (Astro flips with the market, e.g. SPY calls in the morning, puts after the turn).
+FLIP = os.environ.get("FLIP", "1") == "1"
 MAX_OPEN = int(os.environ.get("MAX_OPEN", "8"))  # all open flow positions, swings carried from earlier days included
 MULTI = set("fghijlmtu") | set("knopqrs"); CANCEL = set("ACEG")
 # A2 "Astro-aligned" rules (Denis, 2026-12-02; backtest BT-20261202-A2): SPY/QQQ same-day options added, flow >= 2x
@@ -796,10 +799,23 @@ def run_model(d, replay=False):
            + (f" High conviction (score >= {M['conv']:.3f}): next week's expiry, held up to {NEXT_WEEK_DAYS} days."
               if SWING and NEXT_WEEK else ""))
     tape, chains, hist = Tape(), {}, {}
-    trades, open_t, done_names, last_lean = [], [], set(), None
+    trades, open_t, skipped, last_lean = [], [], set(), None
+
+    def is_open(t, mn):  # live: still held; replay: its exit comes after this bar is seen
+        return t in open_t if not replay else t["exit_at"] > at(d, mn + 5)
+
+    def allowed(n, side, mn):
+        """One play per name a day, plus one flip: the other direction once the first play has closed."""
+        if (n, side) in skipped: return False
+        if any(t["name"] == n and is_open(t, mn) for t in (open_t if not replay else trades)): return False
+        prev = [t for t in trades if t["name"] == n]
+        return not prev or (FLIP and len(prev) == 1 and prev[0]["side"] != side)
+
     if not replay:
         trades = today_entries(d); open_t = open_entries(d)
-        done_names = {t["name"] for t in trades} | {t["name"] for t in open_t}
+        for t in trades:  # same objects in both lists, so is_open works after a restart
+            for o in open_t:
+                if o["occ"] == t["occ"] and o["day"] == d: open_t[open_t.index(o)] = t; t.update(qty=o["qty"], need_target=o["need_target"])
         carried = [t for t in open_t if t["day"] < d]
         if carried:
             tg("Swing plays carried from earlier days: " + "; ".join(
@@ -839,14 +855,15 @@ def run_model(d, replay=False):
                 if f is None: continue
                 fs[side] = f; sc = model_score(M, f)
                 if replay: log(f"MS {d} {m} {n} {side:+d} {sc:.4f} " + " ".join(f"{k}={f[k]:.3f}" for k in M["features"]))
-                if sc >= M["th"] and n not in done_names and mn in sb.get(n, {}): cands.append((sc, n, side, f))
+                if sc >= M["th"] and allowed(n, side, mn) and mn in sb.get(n, {}): cands.append((sc, n, side, f))
             for f in fs.values(): hist[n].append(f["l_buy"])  # history for 'vs its own day' (both sides)
         recent = [t for t in trades if t["m"] > mn - PACE_MIN]
         for sc, n, side, f in sorted(cands, key=lambda z: -z[0]):
             if len(trades) >= MAX_TRADES or len(recent) >= PACE_N: break
             if not replay and len(open_t) >= MAX_OPEN:
                 log(f"{len(open_t)} positions open (max {MAX_OPEN}): no new plays this bar"); break
-            if n in done_names: continue
+            if not allowed(n, side, mn): continue
+            flip = any(t["name"] == n for t in trades)
             price = sb[n][mn]["c"]; want = "call" if side > 0 else "put"; budget = ob.RISK * equity
             if not replay and ob.daily_loss_hit(equity)[0]:
                 tg(f"Skipped {n}: daily loss limit reached"); break
@@ -855,7 +872,8 @@ def run_model(d, replay=False):
             if con: why_c += f" - high conviction ({sc:.3f} >= {M['conv']:.3f})"
             else: conv = False; con, why_c = astro_contract(n, d, want, price, budget, replay)
             if not con:
-                tg(f"Skipped {n} {want.upper()}: no contract under $3 that fits the size"); done_names.add(n); continue
+                tg(f"Skipped {n} {want.upper()}: no contract under $3 that fits the size"); skipped.add((n, side)); continue
+            if flip: why_c += f" - FLIP: the earlier {n} {'PUT' if side > 0 else 'CALL'} is closed"
             xp_n = date.fromisoformat(con["expiration_date"])
             entry = exits_for({"name": n, "side": side, "occ": con["symbol"], "stop": 0.0, "t2": 0.0, "m": mn, "day": d,
                                "until": hold_until(d, xp_n, NEXT_WEEK_DAYS if conv else None), "conv": conv})
@@ -868,20 +886,25 @@ def run_model(d, replay=False):
                     + (f"\nFlow read is {LAG} min delayed (free data)" if LAG else ""))
             entry["plan"] = plan
             if replay:
-                tg("[replay] " + plan); trades.append(entry); done_names.add(n); recent.append(entry); continue
+                r = replay_swing(d, entry) if entry.get("swing") else replay_outcome(d, entry, mode="option")
+                entry["r"] = r
+                if r and "/" in r[2]: entry["exit_at"] = datetime.strptime(f"{d.year}/{r[2]}", "%Y/%m/%d %H:%M").replace(tzinfo=ET)
+                elif r: entry["exit_at"] = at(d, int(r[2].split(":")[0]) * 60 + int(r[2].split(":")[1]))
+                else: entry["exit_at"] = at(d, 960)
+                tg("[replay] " + plan); trades.append(entry); recent.append(entry); continue
             o, err = buy(entry["occ"], budget, 0.0, 0.0, entry["until"] if entry["swing"] else None)
             if not o:
                 tg(f"Skipped {n}: {err}\n{plan}"); continue
             entry.update(qty=int(float(o["filled_qty"])), fill=float(o["filled_avg_price"]))
             place_target(entry)
             tg(f"ENTRY {entry['qty']}x @ ${entry['fill']:.2f}\n{plan}")
-            trades.append(entry); open_t.append(entry); done_names.add(n); recent.append(entry)
+            trades.append(entry); open_t.append(entry); recent.append(entry)
         if not replay and open_t: manage(open_t, d, mn)
         m += 5
     if replay:
         tot, res = 0.0, []
         for t in trades:
-            r = replay_swing(d, t) if t.get("swing") else replay_outcome(d, t, mode="option")
+            r = t["r"]
             if not r: log(f"[replay] {t['name']}: no option bars to score"); continue
             ret, why_x, tx, e, xp = r; usd = ob.RISK * 10000 * ret; tot += usd
             same = replay_outcome(d, t, mode="option") if t.get("swing") else r  # the same play sold by the day rules

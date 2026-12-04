@@ -39,7 +39,7 @@ permissions:
   actions: write   # lets a run queue the next one (hand-off)
 
 concurrency:
-  group: ${{ (github.event_name == 'schedule' || inputs.phase == 'auto') && 'flow-trading' || format('flow-{0}', inputs.phase) }}
+  group: ${{ (github.event_name == 'schedule' || inputs.phase == 'auto') && 'flow-trading' || (inputs.phase == 'replay' && format('flow-replay-{0}', github.run_id)) || format('flow-{0}', inputs.phase) }}  # replays run side by side
   cancel-in-progress: false
 
 jobs:
@@ -85,6 +85,8 @@ jobs:
           SWING_LOCK: "0.5"
           SWING_DAYS: "2"
           MAX_OPEN: "8"
+          NEXT_WEEK: "1"
+          NEXT_WEEK_DAYS: "3"
         run: python flow_bot.py "${{ inputs.phase || (github.event.schedule == '20 21 * * 1-5' && 'record') || 'auto' }}" "${{ inputs.day }}"
       - name: Save flow history
         if: always() && hashFiles('flowbase.json') != ''

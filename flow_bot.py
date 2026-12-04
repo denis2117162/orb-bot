@@ -54,6 +54,11 @@ SWING = os.environ.get("SWING", "1") == "1"
 SWING_TP, SWING_SL = float(os.environ.get("SWING_TP", "3.0")), float(os.environ.get("SWING_SL", "0.65"))
 SWING_LOCK_AT, SWING_LOCK = float(os.environ.get("SWING_LOCK_AT", "1.0")), float(os.environ.get("SWING_LOCK", "0.5"))
 SWING_DAYS = int(os.environ.get("SWING_DAYS", "2"))
+# High conviction (Denis, 2026-12-03: "buy plays for next week if conviction is strong"): when the Astro-likeness score
+# clears the model's top-6-a-day bar (or CONVICTION_SCORE), buy next week's expiry instead of the nearest one, and
+# hold it as a swing for up to NEXT_WEEK_DAYS trading days.
+NEXT_WEEK = os.environ.get("NEXT_WEEK", "1") == "1"
+NEXT_WEEK_DAYS = int(os.environ.get("NEXT_WEEK_DAYS", "3"))
 MAX_OPEN = int(os.environ.get("MAX_OPEN", "8"))  # all open flow positions, swings carried from earlier days included
 MULTI = set("fghijlmtu") | set("knopqrs"); CANCEL = set("ACEG")
 # A2 "Astro-aligned" rules (Denis, 2026-12-02; backtest BT-20261202-A2): SPY/QQQ same-day options added, flow >= 2x
@@ -364,15 +369,16 @@ def flow_contracts(fbars, cs, want, m, price):
     return sorted(tot.values(), key=lambda z: -z[0])  # [(premium, contract), ...]
 
 
-def astro_contract(n, d, want, price, budget, replay=False):
+def astro_contract(n, d, want, price, budget, replay=False, week="this"):
     """Contract the way Astro's posted plays look (24 of their plays, Nov 25 - Dec 2): the nearest expiry (same day
     when one is listed), the first out-of-the-money strike whose price is <= $3 and fits the size (one contract
     <= MIN_ONE_MULT x budget). Live prices from quotes; replays take the first out-of-the-money strike."""
     out = {}
+    lo, hi = (d, d + timedelta(days=7)) if week == "this" else (d + timedelta(days=7 - d.weekday()), d + timedelta(days=13 - d.weekday()))
     for status in (("active",) if not replay else ("inactive", "active")):
         tok = None
         while True:
-            p = dict(underlying_symbols=n, expiration_date_gte=d.isoformat(), expiration_date_lte=(d + timedelta(days=7)).isoformat(),
+            p = dict(underlying_symbols=n, expiration_date_gte=lo.isoformat(), expiration_date_lte=hi.isoformat(),
                      strike_price_gte=f"{price * 0.9:.2f}", strike_price_lte=f"{price * 1.1:.2f}", type=want, limit=1000, status=status)
             if tok: p["page_token"] = tok
             js = get(TRADE, "/v2/options/contracts", **p)
@@ -380,15 +386,17 @@ def astro_contract(n, d, want, price, budget, replay=False):
             tok = js.get("next_page_token")
             if not tok: break
     if not out: return None, ""
-    for exp in sorted({c["expiration_date"] for c in out.values()})[:2]:
+    label = "nearest expiry" if week == "this" else "next week's expiry"
+    exps = sorted({c["expiration_date"] for c in out.values()}, reverse=(week != "this"))  # next week: its Friday first
+    for exp in exps[:2]:
         otm = sorted((c for c in out.values() if c["expiration_date"] == exp and
                       (float(c["strike_price"]) >= price if want == "call" else float(c["strike_price"]) <= price)),
                      key=lambda c: abs(float(c["strike_price"]) - price))
-        if replay and otm: return otm[0], f"nearest expiry, first out-of-the-money strike"
+        if replay and otm: return otm[0], f"{label}, first out-of-the-money strike"
         for c in otm[:8]:
             bid, ask = ob.option_quote(c["symbol"])
             if 0 < ask <= 3.0 and ask * 100 <= ob.MIN_ONE_MULT * budget:
-                return c, f"nearest expiry, first out-of-the-money strike under $3 (${ask:.2f})"
+                return c, f"{label}, first out-of-the-money strike under $3 (${ask:.2f})"
     return None, ""
 
 
@@ -407,12 +415,12 @@ def affordable(cs, want, price, budget):
         last = f"one contract ${ask * 100:,.0f} vs ${budget:,.0f} budget"
     return None, last
 
-def hold_until(d, exp):
-    """Last day to hold: today for same-day contracts; else SWING_DAYS trading days on, never past expiry day."""
+def hold_until(d, exp, hold=None):
+    """Last day to hold: today for same-day contracts; else `hold` (SWING_DAYS) trading days on, never past expiry day."""
     if not SWING or exp <= d: return d
     days = [date.fromisoformat(x["date"]) for x in get(TRADE, "/v2/calendar", start=d.isoformat(), end=exp.isoformat())]
     days = [x for x in days if x >= d] or [d]
-    return days[min(SWING_DAYS, len(days) - 1)]
+    return days[min(SWING_DAYS if hold is None else hold, len(days) - 1)]
 
 
 def exits_for(t):
@@ -684,6 +692,7 @@ def load_model():
     import json
     m = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "astro_model.json")))
     m["th"] = float(os.environ.get("MODEL_THRESHOLD") or m["thresholds"][os.environ.get("MODEL_ALERTS", "12")])
+    m["conv"] = float(os.environ.get("CONVICTION_SCORE") or m["thresholds"]["6"])  # top ~6 a day
     return m
 
 
@@ -783,7 +792,9 @@ def run_model(d, replay=False):
            f"Free data: flow read {LAG} min late, first read about {at(d, SCAN_FIRST + 5 + LAG):%H:%M} ET."
            + (f" Same-day contracts: +{TP_PCT:.0%} / -{SL_PCT:.0%}, out by 15:45. Later expiries are swings: +{SWING_TP:.0%} / "
               f"-{SWING_SL:.0%}, stop up to +{SWING_LOCK:.0%} once up +{SWING_LOCK_AT:.0%}, held up to {SWING_DAYS} days; "
-              f"max {MAX_OPEN} open at once." if SWING else ""))
+              f"max {MAX_OPEN} open at once." if SWING else "")
+           + (f" High conviction (score >= {M['conv']:.3f}): next week's expiry, held up to {NEXT_WEEK_DAYS} days."
+              if SWING and NEXT_WEEK else ""))
     tape, chains, hist = Tape(), {}, {}
     trades, open_t, done_names, last_lean = [], [], set(), None
     if not replay:
@@ -839,12 +850,15 @@ def run_model(d, replay=False):
             price = sb[n][mn]["c"]; want = "call" if side > 0 else "put"; budget = ob.RISK * equity
             if not replay and ob.daily_loss_hit(equity)[0]:
                 tg(f"Skipped {n}: daily loss limit reached"); break
-            con, why_c = astro_contract(n, d, want, price, budget, replay)
+            conv = SWING and NEXT_WEEK and sc >= M["conv"]
+            con, why_c = astro_contract(n, d, want, price, budget, replay, week="next") if conv else (None, "")
+            if con: why_c += f" - high conviction ({sc:.3f} >= {M['conv']:.3f})"
+            else: conv = False; con, why_c = astro_contract(n, d, want, price, budget, replay)
             if not con:
                 tg(f"Skipped {n} {want.upper()}: no contract under $3 that fits the size"); done_names.add(n); continue
             xp_n = date.fromisoformat(con["expiration_date"])
             entry = exits_for({"name": n, "side": side, "occ": con["symbol"], "stop": 0.0, "t2": 0.0, "m": mn, "day": d,
-                               "until": hold_until(d, xp_n)})
+                               "until": hold_until(d, xp_n, NEXT_WEEK_DAYS if conv else None), "conv": conv})
             plan = (f"PLAY {n} {'CALL' if side > 0 else 'PUT'} {float(con['strike_price']):g} exp {xp_n:%m/%d}"
                     f"{' (0DTE)' if xp_n == d else ''} ({con['symbol']}) - {why_c}\n"
                     f"Stock {price:.2f} | Astro-likeness {sc:.2f} | {'call' if side > 0 else 'put'} buying ${f['_buy'] / 1e6:,.2f}M "

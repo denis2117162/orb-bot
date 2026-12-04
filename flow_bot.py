@@ -512,7 +512,7 @@ def swing_locked(t, d):
     """Has a carried swing already been up +SWING_LOCK_AT since entry? (then its stop sits at +SWING_LOCK)"""
     try:
         js = get(DATA, "/v1beta1/options/bars", symbols=t["occ"], timeframe="5Min",
-                 start=at(t["day"], t["m"]).isoformat(), end=min(now(), at(d, 960)).isoformat(), limit=10000)
+                 start=at(t["day"], t["m"]).isoformat(), end=min(now() - timedelta(minutes=16), at(d, 960)).isoformat(), limit=10000)
         hi = max((x["h"] for x in (js.get("bars") or {}).get(t["occ"], [])
                   if 570 <= bar_start(ts(x["t"])) < 960), default=0)  # regular hours only
         return hi >= t["fill"] * (1 + SWING_LOCK_AT)
@@ -950,7 +950,8 @@ def replay_swing(d, t):
     stops watched from 9:35 on later days, so an overnight gap fills at that bar's open), else the 15:45 bar."""
     out, tok = [], None
     while True:
-        p = dict(symbols=t["occ"], timeframe="5Min", start=at(d, 570).isoformat(), end=at(t["until"], 960).isoformat(), limit=10000)
+        end = min(at(t["until"], 960), now() - timedelta(minutes=16))  # free plan: bars must be 15+ min old
+        p = dict(symbols=t["occ"], timeframe="5Min", start=at(d, 570).isoformat(), end=end.isoformat(), limit=10000)
         if tok: p["page_token"] = tok
         js = get(DATA, "/v1beta1/options/bars", **p); out += (js.get("bars") or {}).get(t["occ"], []); tok = js.get("next_page_token")
         if not tok: break

@@ -76,9 +76,12 @@ def log(msg):
 
 
 def req(method, url, body=None, tries=4):
+    """HTTP with retries. 429 (rate limit: the request was not processed, so a retry can't double an order) backs
+    off up to ~2.5 min in total, honouring Retry-After; other errors retry `tries` times briefly."""
     data = json.dumps(body).encode() if body is not None else None
     h = dict(HDR, **({"Content-Type": "application/json"} if data else {}))
-    for k in range(tries):
+    k, k429 = 0, 0
+    while True:
         try:
             r = urllib.request.Request(url, data=data, headers=h, method=method)
             with urllib.request.urlopen(r, timeout=20) as resp:
@@ -86,13 +89,18 @@ def req(method, url, body=None, tries=4):
                 return json.loads(txt) if txt else {}
         except urllib.error.HTTPError as e:
             msg = e.read().decode()[:300]
-            if e.code in (429, 500, 502, 503, 504) and k < tries - 1:
-                time.sleep(2 + 2 * k)
+            if e.code == 429 and k429 < 8:
+                wait = e.headers.get("Retry-After") if e.headers else None
+                time.sleep(min(30, float(wait)) if wait and wait.replace(".", "").isdigit() else min(30, 3 * 2 ** k429))
+                k429 += 1
+                continue
+            if e.code in (500, 502, 503, 504) and k < tries - 1:
+                time.sleep(2 + 2 * k); k += 1
                 continue
             raise RuntimeError(f"{method} {url.split('?')[0]} -> HTTP {e.code}: {msg}")
         except (urllib.error.URLError, TimeoutError) as e:
             if k < tries - 1:
-                time.sleep(2 + 2 * k)
+                time.sleep(2 + 2 * k); k += 1
                 continue
             raise RuntimeError(f"{method} {url.split('?')[0]} -> {e}")
 

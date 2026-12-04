@@ -884,7 +884,10 @@ def run_model(d, replay=False):
             r = replay_swing(d, t) if t.get("swing") else replay_outcome(d, t, mode="option")
             if not r: log(f"[replay] {t['name']}: no option bars to score"); continue
             ret, why_x, tx, e, xp = r; usd = ob.RISK * 10000 * ret; tot += usd
-            res.append((d, t["name"], "CALL" if t["side"] > 0 else "PUT", f"{at(d, t['m'] + 5):%H:%M}", tx, why_x, e, xp, ret, ret))
+            same = replay_outcome(d, t, mode="option") if t.get("swing") else r  # the same play sold by the day rules
+            tag = (" [next week]" if t.get("conv") else " [swing]") if t.get("swing") else ""
+            res.append((d, t["name"] + tag, "CALL" if t["side"] > 0 else "PUT", f"{at(d, t['m'] + 5):%H:%M}", tx, why_x, e, xp, ret,
+                        same[0] if same else ret))
             tg(f"[replay] {t['name']} exit {tx} ({why_x}): option ${e:.2f} -> ${xp:.2f}, {ret:+.0%} after costs = {usd:+,.0f}")
         tg(f"[replay {d}] {len(trades)} plays, total {tot:+,.0f}"); return res
     tg(f"Flow bot scan done for today: {len(trades)} plays, {len(open_t)} still open (managed until 15:45)")
@@ -1063,10 +1066,11 @@ def main(phase, arg=None):
             allr += (run_model if SIGNAL_MODE == "model" else run)(date.fromisoformat(x["date"]), replay=True) or []
         if allr:
             log("REPLAY TABLE (day, name, side, entry, exit, why, option in, option out, return after costs, "
-                f"return with the {'VWAP' if EXIT_MODE == 'option' else 'option +100%/-50%'} exit):")
+                f"{'the same play sold the same day (+100%/-50%)' if EXIT_MODE == 'option' else 'return with the option +100%/-50% exit'}):")
             for r in allr: log("  " + " | ".join([str(r[0]), r[1], r[2], r[3], r[4], r[5], f"{r[6]:.2f}", f"{r[7]:.2f}",
                                                    f"{r[8]:+.0%}", f"{r[9]:+.0%}"]))
-            for lab, i in ((f"bot's exits ({EXIT_MODE})", 8), ("other exit (" + ("vwap" if EXIT_MODE == "option" else "option") + ")", 9)):
+            for lab, i in ((f"bot's exits ({EXIT_MODE}{', swings held' if SWING else ''})", 8),
+                           ("same plays, all sold the same day (+100%/-50%)" if EXIT_MODE == "option" else "other exit (option)", 9)):
                 rets = [r[i] for r in allr]
                 log(f"REPLAY SUMMARY {a}..{b} [{lab}]: {len(rets)} plays, win {sum(x > 0 for x in rets) / len(rets):.0%}, "
                     f"avg {sum(rets) / len(rets):+.1%}, median {statistics.median(rets):+.1%}, "

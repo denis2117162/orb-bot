@@ -33,6 +33,9 @@ on:
       early:
         description: "replay only: 1 = include early-close days"
         default: ""
+      reentry:
+        description: "1 = allow re-entry after a closed play (testing; replays only for now)"
+        default: ""
 
 permissions:
   contents: read
@@ -89,6 +92,7 @@ jobs:
           NEXT_WEEK_DAYS: "3"
           FLIP: "1"
           MAX_PREMIUM: "5.0"
+          REENTRY: ${{ inputs.reentry || '0' }}
         run: python flow_bot.py "${{ inputs.phase || (github.event.schedule == '20 21 * * 1-5' && 'record') || 'auto' }}" "${{ inputs.day }}"
       - name: Save flow history
         if: always() && hashFiles('flowbase.json') != ''

@@ -66,6 +66,11 @@ NEXT_WEEK_DAYS = int(os.environ.get("NEXT_WEEK_DAYS", "3"))
 # Flip (Denis, 2026-12-04): a name already played today can be played once more, the other direction, once its
 # first play has closed (Astro flips with the market, e.g. SPY calls in the morning, puts after the turn).
 FLIP = os.environ.get("FLIP", "1") == "1"
+# Re-entry (testing, 2026-12-05; off unless REENTRY=1): after a play on a name closes, the same direction can be bought
+# again when fresh flow (a 15-minute window that starts after the exit) clears the bar again; Astro re-enters like
+# this (Dec 4: SPY/QQQ puts stopped in the midday chop, then the afternoon leg down). Max MAX_PER_NAME plays a name a day.
+REENTRY = os.environ.get("REENTRY", "0") == "1"
+MAX_PER_NAME = int(os.environ.get("MAX_PER_NAME", "3"))
 MAX_OPEN = int(os.environ.get("MAX_OPEN", "8"))  # all open flow positions, swings carried from earlier days included
 MULTI = set("fghijlmtu") | set("knopqrs"); CANCEL = set("ACEG")
 # A2 "Astro-aligned" rules (Denis, 2026-12-02; backtest BT-20261202-A2): SPY/QQQ same-day options added, flow >= 2x
@@ -808,12 +813,24 @@ def run_model(d, replay=False):
     def is_open(t, mn):  # live: still held; replay: its exit comes after this bar is seen
         return t in open_t if not replay else t["exit_at"] > at(d, mn + 5)
 
+    def exit_time(t):
+        if "exit_at" not in t:  # live, after a restart: when its sell filled
+            sold = [o for o in get(TRADE, "/v2/orders", status="closed", symbols=t["occ"], limit=20)
+                    if o["side"] == "sell" and float(o.get("filled_qty") or 0) > 0 and o.get("filled_at")]
+            t["exit_at"] = max((ts(o["filled_at"]) for o in sold), default=now())
+        return t["exit_at"]
+
     def allowed(n, side, mn):
-        """One play per name a day, plus one flip: the other direction once the first play has closed."""
+        """One play per name a day, plus one flip (the other direction once the first play has closed); with REENTRY,
+        also the same direction again on fresh flow after the last play closed, up to MAX_PER_NAME a day."""
         if (n, side) in skipped: return False
         if any(t["name"] == n and is_open(t, mn) for t in (open_t if not replay else trades)): return False
         prev = [t for t in trades if t["name"] == n]
-        return not prev or (FLIP and len(prev) == 1 and prev[0]["side"] != side)
+        if not prev: return True
+        if not REENTRY: return FLIP and len(prev) == 1 and prev[0]["side"] != side
+        if len(prev) >= MAX_PER_NAME: return False
+        if prev[-1]["side"] != side: return FLIP
+        return at(d, m - 10) >= exit_time(prev[-1])  # the signal's 15-min flow window starts after the exit
 
     if not replay:
         trades = today_entries(d); open_t = open_entries(d)
@@ -867,7 +884,8 @@ def run_model(d, replay=False):
             if not replay and len(open_t) >= MAX_OPEN:
                 log(f"{len(open_t)} positions open (max {MAX_OPEN}): no new plays this bar"); break
             if not allowed(n, side, mn): continue
-            flip = any(t["name"] == n for t in trades)
+            flip = any(t["name"] == n for t in trades) and [t for t in trades if t["name"] == n][-1]["side"] != side
+            again = any(t["name"] == n for t in trades) and not flip
             price = sb[n][mn]["c"]; want = "call" if side > 0 else "put"; budget = ob.RISK * equity
             if not replay and ob.daily_loss_hit(equity)[0]:
                 tg(f"Skipped {n}: daily loss limit reached"); break
@@ -878,6 +896,7 @@ def run_model(d, replay=False):
             if not con:
                 tg(f"Skipped {n} {want.upper()}: no contract under ${MAX_PREMIUM:g} that fits the size"); skipped.add((n, side)); continue
             if flip: why_c += f" - FLIP: the earlier {n} {'PUT' if side > 0 else 'CALL'} is closed"
+            if again: why_c += f" - RE-ENTRY: fresh {want} flow after the earlier {n} {want.upper()} closed"
             xp_n = date.fromisoformat(con["expiration_date"])
             entry = exits_for({"name": n, "side": side, "occ": con["symbol"], "stop": 0.0, "t2": 0.0, "m": mn, "day": d,
                                "until": hold_until(d, xp_n, NEXT_WEEK_DAYS if conv else None), "conv": conv})
@@ -1040,7 +1059,7 @@ def manage(open_t, d, m):
                         if o["side"] == "sell" and float(o.get("filled_qty") or 0) > 0]
                 px = float(sold[0]["filled_avg_price"]) if sold else t["fill"] * (1 + tp)
                 tg(f"EXIT {t['name']} (target +{tp:.0%}) @ ${px:.2f}: {(px - t['fill']) * t['qty'] * 100:+,.0f} "
-                   f"({px / t['fill'] - 1:+.0%})"); open_t.remove(t); continue
+                   f"({px / t['fill'] - 1:+.0%})"); t["exit_at"] = now(); open_t.remove(t); continue
             if t.get("until") and t["until"] < d:
                 exit_trade(t, open_t, "past its hold date"); continue
             if t.get("need_target"): place_target(t)
@@ -1072,7 +1091,7 @@ def exit_trade(t, open_t, why):
         tg(f"EXIT {t['name']} ({why}) @ ${px:.2f}: {pnl:+,.0f} ({px / t['fill'] - 1:+.0%})")
     except Exception as e:
         tg(f"EXIT FAILED {t['name']} ({why}): {e} - retrying next check"); return
-    open_t.remove(t)
+    t["exit_at"] = now(); open_t.remove(t)
 
 
 def main(phase, arg=None):

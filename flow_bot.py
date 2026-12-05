@@ -381,10 +381,12 @@ def flow_contracts(fbars, cs, want, m, price):
     return sorted(tot.values(), key=lambda z: -z[0])  # [(premium, contract), ...]
 
 
-def astro_contract(n, d, want, price, budget, replay=False, week="this"):
+def astro_contract(n, d, want, price, budget, replay=False, week="this", when=None):
     """Contract the way Astro's posted plays look (24 of their plays, Nov 25 - Dec 2): the nearest expiry (same day
     when one is listed), the first out-of-the-money strike whose price is <= MAX_PREMIUM ($5) and fits the size (one contract
-    <= MIN_ONE_MULT x budget). Live prices from quotes; replays take the first out-of-the-money strike."""
+    <= MIN_ONE_MULT x budget). Live prices from quotes; replays (no quote history) use the last trade in the 20 min
+    before `when` plus 2% as the ask, so they buy what the live bot could afford (fixed 2026-12-05: replays used to take
+    the first out-of-the-money strike at any price, e.g. $7-11 next-week SPY/QQQ puts the live bot can't buy)."""
     out = {}
     lo, hi = (d, d + timedelta(days=7)) if week == "this" else (d + timedelta(days=7 - d.weekday()), d + timedelta(days=13 - d.weekday()))
     for status in (("active",) if not replay else ("inactive", "active")):
@@ -404,7 +406,18 @@ def astro_contract(n, d, want, price, budget, replay=False, week="this"):
         otm = sorted((c for c in out.values() if c["expiration_date"] == exp and
                       (float(c["strike_price"]) >= price if want == "call" else float(c["strike_price"]) <= price)),
                      key=lambda c: abs(float(c["strike_price"]) - price))
-        if replay and otm: return otm[0], f"{label}, first out-of-the-money strike"
+        if replay:
+            if not otm: continue
+            if when is None: return otm[0], f"{label}, first out-of-the-money strike"  # legacy A2 replays
+            cand = otm[:8]
+            js = get(DATA, "/v1beta1/options/bars", symbols=",".join(c["symbol"] for c in cand), timeframe="1Min",
+                     start=(when - timedelta(minutes=20)).isoformat(), end=when.isoformat(), limit=10000)
+            last = {k: v[-1]["c"] for k, v in (js.get("bars") or {}).items() if v}
+            for c in cand:
+                px = last.get(c["symbol"])
+                if px and px * 1.02 <= MAX_PREMIUM and px * 102 <= ob.MIN_ONE_MULT * budget:
+                    return c, f"{label}, first out-of-the-money strike under ${MAX_PREMIUM:g} (~${px * 1.02:.2f}, last trade + 2%)"
+            continue
         for c in otm[:8]:
             bid, ask = ob.option_quote(c["symbol"])
             if 0 < ask <= MAX_PREMIUM and ask * 100 <= ob.MIN_ONE_MULT * budget:
@@ -890,9 +903,9 @@ def run_model(d, replay=False):
             if not replay and ob.daily_loss_hit(equity)[0]:
                 tg(f"Skipped {n}: daily loss limit reached"); break
             conv = SWING and NEXT_WEEK and sc >= M["conv"]
-            con, why_c = astro_contract(n, d, want, price, budget, replay, week="next") if conv else (None, "")
+            con, why_c = astro_contract(n, d, want, price, budget, replay, week="next", when=at(d, mn + 5)) if conv else (None, "")
             if con: why_c += f" - high conviction ({sc:.3f} >= {M['conv']:.3f})"
-            else: conv = False; con, why_c = astro_contract(n, d, want, price, budget, replay)
+            else: conv = False; con, why_c = astro_contract(n, d, want, price, budget, replay, when=at(d, mn + 5))
             if not con:
                 tg(f"Skipped {n} {want.upper()}: no contract under ${MAX_PREMIUM:g} that fits the size"); skipped.add((n, side)); continue
             if flip: why_c += f" - FLIP: the earlier {n} {'PUT' if side > 0 else 'CALL'} is closed"

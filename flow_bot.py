@@ -711,6 +711,15 @@ MODEL_NAMES = [x.strip() for x in os.environ.get("MODEL_NAMES", "").split(",") i
     list(dict.fromkeys(ALL + ["MSTR", "LITE", "DELL", "ORCL", "ANT"]))
 ISO = set("Sbd")
 PACE_N, PACE_MIN = int(os.environ.get("PACE_N", "2")), int(os.environ.get("PACE_MIN", "30"))
+# Shadow model (log only, never trades): "looks like an Astro Magnitude play" (Dec 2026 engine), same 15 inputs.
+SHADOW_MAG = os.environ.get("SHADOW_MAG", "1") == "1"
+SHADOW_TH = float(os.environ.get("SHADOW_TH", "0.5"))
+
+
+def load_mag():
+    import json
+    f = os.path.join(os.path.dirname(os.path.abspath(__file__)), "astro_model_mag.json")
+    return json.load(open(f)) if SHADOW_MAG and os.path.exists(f) else None
 
 
 def load_model():
@@ -808,6 +817,7 @@ def model_score(M, f):
 
 def run_model(d, replay=False):
     M = load_model(); names = MODEL_NAMES
+    MAG = load_mag(); shadow_done = set()
     a = ob.account() if not replay else {"equity": "10000"}
     equity = ob.sizing_equity(float(a["equity"])) if not replay else 10000.0
     log(f"flow bot (Astro model) {'REPLAY ' if replay else ''}{d}: {len(names)} names, threshold {M['th']:.3f}, lag {LAG} min")
@@ -880,7 +890,7 @@ def run_model(d, replay=False):
         w = lean_word(lean)
         if w != last_lean and why:
             tg(f"{'[replay] ' if replay else ''}DESK {at(d, mn + 5):%H:%M}: leaning {w} ({lean:+d}/4) - {why}"); last_lean = w
-        cands = []
+        cands = []; shadow_c = []
         for n, ch in chains.items():
             if m not in sb.get(n, {}): continue
             fs = {}
@@ -890,6 +900,9 @@ def run_model(d, replay=False):
                 fs[side] = f; sc = model_score(M, f)
                 if replay: log(f"MS {d} {m} {n} {side:+d} {sc:.4f} " + " ".join(f"{k}={f[k]:.3f}" for k in M["features"]))
                 if sc >= M["th"] and allowed(n, side, mn) and mn in sb.get(n, {}): cands.append((sc, n, side, f))
+                if MAG and 575 <= m <= 900 and n not in shadow_done and mn in sb.get(n, {}):
+                    smag = model_score(MAG, f)
+                    if smag >= SHADOW_TH: shadow_c.append((smag, n, side))
             for f in fs.values(): hist[n].append(f["l_buy"])  # history for 'vs its own day' (both sides)
         recent = [t for t in trades if t["m"] > mn - PACE_MIN]
         for sc, n, side, f in sorted(cands, key=lambda z: -z[0]):
@@ -935,6 +948,21 @@ def run_model(d, replay=False):
             place_target(entry)
             tg(f"ENTRY {entry['qty']}x @ ${entry['fill']:.2f}\n{plan}")
             trades.append(entry); open_t.append(entry); recent.append(entry)
+        for smag, n, side in sorted(shadow_c, key=lambda z: -z[0]):   # shadow: log only, no orders, no Telegram
+            if n in shadow_done: continue
+            shadow_done.add(n)
+            try:
+                want = "call" if side > 0 else "put"
+                con, _ = astro_contract(n, d, want, sb[n][mn]["c"], ob.RISK * 10000.0, replay, when=at(d, mn + 5))
+                if not con: log(f"SHADOW MAG {d} {at(d, mn + 5):%H:%M} {n} {want} score {smag:.3f}: no contract"); continue
+                log(f"SHADOW MAG {d} {at(d, mn + 5):%H:%M} {n} {want.upper()} {con['symbol']} score {smag:.3f}")
+                if replay:
+                    se = exits_for({"name": n, "side": side, "occ": con["symbol"], "stop": 0.0, "t2": 0.0, "m": mn, "day": d,
+                                    "until": hold_until(d, date.fromisoformat(con["expiration_date"]), None), "conv": False})
+                    r = replay_outcome(d, se, mode="option")
+                    log(f"SHADOW RESULT {d} {n} {want.upper()} {con['symbol']}: {r}")
+            except Exception as ex:
+                log(f"SHADOW MAG error {n}: {ex}")
         if not replay and open_t: manage(open_t, d, mn)
         m += 5
     if replay:

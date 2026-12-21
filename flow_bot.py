@@ -714,6 +714,11 @@ PACE_N, PACE_MIN = int(os.environ.get("PACE_N", "2")), int(os.environ.get("PACE_
 # Shadow model (log only, never trades): "looks like an Astro Magnitude play" (Dec 2026 engine), same 15 inputs.
 SHADOW_MAG = os.environ.get("SHADOW_MAG", "1") == "1"
 SHADOW_TH = float(os.environ.get("SHADOW_TH", "0.5"))
+# Chop filter (Astro's rule): no new plays while the market flips direction 2+ times in 30 min. Off unless CHOP_SKIP set.
+# flow = sign of the session's cumulative SPY+QQQ net option premium (calls bought-sold minus puts bought-sold);
+# price = SPY above/below its open.
+CHOP_SKIP = os.environ.get("CHOP_SKIP", "0")   # "0" off, "flow", "price"
+CHOP_FLIPS = int(os.environ.get("CHOP_FLIPS", "2"))
 
 
 def load_mag():
@@ -832,6 +837,7 @@ def run_model(d, replay=False):
               if SWING and NEXT_WEEK else ""))
     tape, chains, hist = Tape(), {}, {}
     trades, open_t, skipped, last_lean = [], [], set(), None
+    chop_sig, chop_cum, chop_seen = [], 0.0, set()
 
     def is_open(t, mn):  # live: still held; replay: its exit comes after this bar is seen
         return t in open_t if not replay else t["exit_at"] > at(d, mn + 5)
@@ -904,6 +910,23 @@ def run_model(d, replay=False):
                     smag = model_score(MAG, f)
                     if smag >= SHADOW_TH: shadow_c.append((smag, n, side))
             for f in fs.values(): hist[n].append(f["l_buy"])  # history for 'vs its own day' (both sides)
+        if CHOP_SKIP != "0":
+            if m not in chop_seen:
+                chop_seen.add(m)
+                if CHOP_SKIP == "flow":
+                    for ix in ("SPY", "QQQ"):
+                        for sy, s_ in chains.get(ix, {}).items():
+                            b = tape.bars.get((sy, m))
+                            if b: chop_cum += s_ * (b[0] - b[1])
+                    chop_sig.append(1 if chop_cum > 0 else -1 if chop_cum < 0 else 0)
+                else:
+                    r = sb.get("SPY", {}).get(m, {}); o = sb.get("SPY", {}).get(min(sb.get("SPY", {}) or [m]), {})
+                    chop_sig.append(1 if r.get("c", 0) > o.get("o", 0) else -1)
+            w7 = [x for x in chop_sig[-7:] if x]
+            flips = sum(1 for a_, b_ in zip(w7, w7[1:]) if a_ != b_)
+            if flips >= CHOP_FLIPS and cands:
+                log(f"CHOP {d} {at(d, mn + 5):%H:%M}: market {CHOP_SKIP} flipped {flips}x in 30 min - skipping {len(cands)} candidate(s)")
+                cands = []
         recent = [t for t in trades if t["m"] > mn - PACE_MIN]
         for sc, n, side, f in sorted(cands, key=lambda z: -z[0]):
             if len(trades) >= MAX_TRADES or len(recent) >= PACE_N: break

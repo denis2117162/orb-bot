@@ -25,7 +25,7 @@ Phases:  auto (scheduled), replay YYYY-MM-DD (run the whole pipeline on a past d
 PAPER ONLY: refuses non-paper accounts (same check as orb_bot).
 """
 import math, os, re, statistics, sys, time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 import orb_bot as ob
 
 ob.TAG = "flow"  # order tags and realized P&L belong to this bot
@@ -1192,7 +1192,10 @@ def main(phase, arg=None):
     if not cal or cal[0]["date"] != d.isoformat():
         log("market closed today"); return
     if cal[0].get("close", "16:00") != "16:00":
-        log("early-close day: the flow bot does not trade"); return
+        log("early-close day: the flow bot does not trade")
+        if phase == "auto" and first_run_today(d):
+            tg(f"Flow bot (paper): {d:%a %b %d} is an early-close day (market closes {cal[0]['close']} ET), so it is not trading today.")
+        return
     if phase == "auto":
         ob.account()  # paper-only check
         if now() >= at(d, 960):
@@ -1205,6 +1208,23 @@ def main(phase, arg=None):
         (run_model if SIGNAL_MODE == "model" else run)(d)
     elif phase == "status":
         ob.account(); log(f"today's plays: {today_entries(d)}; open: {open_entries(d)}")
+
+
+def first_run_today(d):
+    """True if this is the earliest run of this workflow today (so a once-a-day Telegram note is sent once)."""
+    try:
+        import json, urllib.request
+        repo, rid, tok = os.environ.get("GITHUB_REPOSITORY"), os.environ.get("GITHUB_RUN_ID"), os.environ.get("GITHUB_TOKEN")
+        if not (repo and rid and tok): return True
+        wf = os.environ.get("GITHUB_WORKFLOW_REF", "").split("@")[0].split("/")[-1] or "flow-bot.yml"
+        since = at(d, 0).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")   # midnight ET, in UTC
+        rq = urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/workflows/{wf}/runs?per_page=30&created=%3E%3D{since}",
+                                    headers={"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json"})
+        runs = json.load(urllib.request.urlopen(rq, timeout=15)).get("workflow_runs", [])
+        live = [r for r in runs if r["event"] == "schedule" or (r["event"] == "workflow_dispatch" and "replay" not in (r.get("display_title") or "").lower())]
+        return not any(r["id"] < int(rid) for r in live)
+    except Exception:
+        return True
 
 
 if __name__ == "__main__":

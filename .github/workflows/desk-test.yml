@@ -1,0 +1,37 @@
+name: Desk updater test
+
+# Feeds the web page in docs/. It only reads: GET requests to Alpaca and this repo's run logs. It never touches the
+# trading bot. Starts whenever the flow bot starts, updates every 5 minutes until the close, then does the daily
+# market and stock lists. The result is encrypted with the DASH_PASSCODE secret before it leaves the job.
+on:
+  push:
+    branches: [desk-test]
+permissions:
+  contents: write   # the desk-data branch
+  actions: write    # read the bot's logs, hand off to the next run
+concurrency:
+  group: desk-test
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q numpy==2.1.3 cryptography==43.0.3
+      - name: Update
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALPACA_KEY_ID: ${{ secrets.ALPACA_KEY_ID }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          DESK_BRANCH: desk-data-test
+          MODE: PAPER
+        run: |
+          export DASH_PASSCODE=$(openssl rand -hex 24); echo "::add-mask::$DASH_PASSCODE"
+          printf %s "$DASH_PASSCODE" | openssl pkeyutl -encrypt -pubin -inkey dash/test_pub.pem -pkeyopt rsa_padding_mode:oaep | base64 -w0 > /tmp/k
+          echo "WRAPPED $(cat /tmp/k)"
+          python dash/update.py
+          python dash/test_lean.py

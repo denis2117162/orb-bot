@@ -8,3 +8,9 @@ options through Alpaca's paper API. Research and results live in a separate priv
 
 Paper only. Keys are read from GitHub encrypted secrets and never stored in this repository.
 Not investment advice.
+
+## Desk
+
+- `docs/`: the web page (GitHub Pages). It holds no data; it downloads an encrypted file and opens it with a passcode.
+- `dash/update.py`, `.github/workflows/desk.yml`: writes that file to the `desk-data` branch. Read-only, separate from the bot.
+- Needs the `DASH_PASSCODE` secret (12+ characters).

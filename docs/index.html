@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Trading desk</title>
 <meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src https://api.github.com https://raw.githubusercontent.com; base-uri 'none'; form-action 'none'">
@@ -32,7 +32,7 @@ nav{display:flex;margin-left:auto;gap:4px}nav a{color:var(--soft);text-decoratio
 <header class="w top"><h1>Trading desk</h1><span class="paper">Paper</span><nav aria-label="Sections" hidden><a href="#today">Today</a><a href="#market">Market</a><a href="#stocks">Stocks</a><a href="#outlook">Outlook</a><a href="#plays">Plays</a><a href="#results">Results</a><a href="#bot">Bot</a></nav></header>
 
 <style>
-nav[hidden],main[hidden]{display:none}@media(max-width:820px){nav a{flex:1 1 auto;padding:0 3px}}.lock{max-width:440px;margin:0 auto;padding:12vh 20px}.lock h2{font-size:32px;margin-bottom:10px}.lock form{display:grid;gap:12px;margin-top:22px}.lock input[type=password]{min-height:52px;font-size:18px;padding:8px 14px;border:2px solid var(--ink);border-radius:6px;background:var(--bg)}.lock .keep{display:flex;gap:10px;align-items:center;min-height:44px}.lock .keep input{width:22px;height:22px;accent-color:var(--ink)}.lock .bad{color:var(--down);font-weight:600;min-height:24px}
+nav[hidden],main[hidden]{display:none}@media(max-width:820px){:root{--lift:max(10px,calc(env(safe-area-inset-bottom) + 8px))}nav{padding:6px calc(10px + env(safe-area-inset-right)) var(--lift) calc(10px + env(safe-area-inset-left))}nav a{flex:1 1 auto;padding:0 2px}body{padding-bottom:calc(70px + var(--lift))}.toast{bottom:calc(76px + var(--lift))}}@media(max-width:820px) and (display-mode:standalone){:root{--lift:max(30px,calc(env(safe-area-inset-bottom) + 8px))}}.top{padding-top:env(safe-area-inset-top)}.lock{max-width:440px;margin:0 auto;padding:12vh 20px}.lock h2{font-size:32px;margin-bottom:10px}.lock form{display:grid;gap:12px;margin-top:22px}.lock input[type=password]{min-height:52px;font-size:18px;padding:8px 14px;border:2px solid var(--ink);border-radius:6px;background:var(--bg)}.lock .keep{display:flex;gap:10px;align-items:center;min-height:44px}.lock .keep input{width:22px;height:22px;accent-color:var(--ink)}.lock .bad{color:var(--down);font-weight:600;min-height:24px}
 .stat{display:flex;flex-wrap:wrap;gap:4px 18px;padding-block:12px}.stat .lt{font-weight:700}
 </style>
 <div class="lock" id="lock"><h2>Unlock your desk</h2><p class="soft">Your data is encrypted. It only opens with your passcode, here on your device.</p><form id="lf"><label for="pw"><b>Passcode</b></label><input id="pw" type="password" autocomplete="current-password" required><label class="keep"><input type="checkbox" id="keep" checked>Stay unlocked on this device</label><button class="btn main" id="go1">Unlock</button><p class="bad" id="lerr" role="alert"></p></form></div>

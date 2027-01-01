@@ -160,7 +160,7 @@ def trades(S):
 
 def read_log(S, txt):
     """One bot run's log -> plan details, session events, start time. Replays are skipped."""
-    if "TG: [replay" in txt or "REPLAY" in txt: return
+    if "TG: [replay" in txt or re.search(r"REPLAY \d{4}-", txt): return
     seen = {(d, json.dumps(e)) for d, l in S["ses"].items() for e in l}; fresh = {}
     for m in re.finditer(r"\[(\d{4}-\d\d-\d\d) (\d\d:\d\d):\d\d E[SD]T\] (.*)", txt):
         d, t, x = m.groups()

@@ -49,9 +49,11 @@ def get(base, path, **p):
 
 
 def gh(path):
-    r = subprocess.run(["gh", "api", path], capture_output=True, text=True, errors="replace")
-    if r.returncode: raise RuntimeError("GitHub: " + r.stderr[:120])
-    return r.stdout
+    r = urllib.request.Request("https://api.github.com/" + path, headers={"Accept": "application/vnd.github+json", "User-Agent": "desk"})
+    r.add_unredirected_header("Authorization", "Bearer " + os.environ["GH_TOKEN"])   # not sent on to the log storage host
+    try:
+        with urllib.request.urlopen(r, timeout=60) as f: return f.read().decode(errors="replace")
+    except urllib.error.HTTPError as e: raise RuntimeError(f"GitHub: HTTP {e.code}") from None
 
 
 def ts(x): return datetime.fromisoformat(re.sub(r"(\.\d{6})\d+", r"\1", x.replace("Z", "+00:00"))).astimezone(ET)
